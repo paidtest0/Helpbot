@@ -89,7 +89,7 @@ def get_tenant_db(tenant_owner_id: int):
     if tenant_owner_id == OWNER_ID:
         return main_db
     client = db_clients.get(tenant_owner_id)
-    if client:
+    if client is not None:
         return client["movie_search_bot_user"]
     doc = user_dbs_col.find_one({"_id": tenant_owner_id})
     if not doc or not doc.get("mongo_uri"):
@@ -455,7 +455,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     else:
         tdb = get_tenant_db(route["owner_id"])
-        cnt = tdb["posts"].count_documents({"channel_id": route["channel_id"]}) if tdb else 0
+        cnt = tdb["posts"].count_documents({"channel_id": route["channel_id"]}) if tdb is not None else 0
         txt = (
             f"📊 <b>Group Status:</b>\n"
             f"• Group ID: <code>{msg.chat.id}</code>\n"
@@ -701,7 +701,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             old_c = db_clients.get(user.id)
-            if old_c and old_c is not main_client:
+            if old_c is not None and old_c is not main_client:
                 try:
                     old_c.close()
                 except Exception:
@@ -775,12 +775,12 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        route = group_routes_col.find_one({"_id": gid}) if gid else None
+        route = group_routes_col.find_one({"_id": gid}) if gid is not None else None
         if not route or (route["owner_id"] != user.id and user.id != OWNER_ID):
             user_input_state.pop(user.id, None)
             return
         tdb = get_tenant_db(route["owner_id"])
-        cfg = tdb["groups"].find_one({"_id": gid}) if tdb else None
+        cfg = tdb["groups"].find_one({"_id": gid}) if tdb is not None else None
         if not cfg:
             user_input_state.pop(user.id, None)
             return
@@ -1115,8 +1115,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await answer_once("⚠️ यह बटन आपके लिए नहीं है! खुद Movie का नाम लिखें।", True)
                 return
             route = group_routes_col.find_one({"_id": group_id})
-            tdb = get_tenant_db(route["owner_id"]) if route else None
-            cfg = tdb["groups"].find_one({"_id": group_id}) if tdb else None
+            tdb = get_tenant_db(route["owner_id"]) if route is not None else None
+            cfg = tdb["groups"].find_one({"_id": group_id}) if tdb is not None else None
             if not cfg:
                 await answer_once("⚠️ ग्रुप डेटा नहीं मिला।", True)
                 return
@@ -1273,7 +1273,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             btns = []
             for gr in my_groups:
                 tdb = get_tenant_db(gr["owner_id"])
-                gdoc = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb else None
+                gdoc = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb is not None else None
                 gname = str(gdoc.get("title") or gr["_id"]) if gdoc else str(gr["_id"])
                 btns.append([InlineKeyboardButton(f"⚙️ {gname}", callback_data=f"grp:{gr['_id']}")])
             btns.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")])
@@ -1341,7 +1341,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await answer_once("❌ एक्सेस नहीं है।", True)
             return
         tdb = get_tenant_db(route["owner_id"])
-        cfg = tdb["groups"].find_one({"_id": gid}) if tdb else None
+        cfg = tdb["groups"].find_one({"_id": gid}) if tdb is not None else None
         if not cfg:
             await answer_once("❌ ग्रुप डेटा नहीं मिला।", True)
             return
