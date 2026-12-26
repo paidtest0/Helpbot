@@ -564,7 +564,7 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "channel_link": "",
                 "force_sub": False,
                 "delete_time": 300,
-                "del_notfound": False,
+                "del_notfound": True,
                 "notice_on": True,
                 "ad_text": "",
             },
@@ -933,16 +933,28 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     if is_new:
         preview = "\n".join(text.split("\n")[:2]).strip()[:180]
-        notice_text = (
+        base_notice = (
             f"📢 <b>नया अपडेट (New Added)!</b>\n\n"
             f"🎬 <b>{html.escape(preview)}</b>\n\n"
-            f"✅ <i>यह Movie/Series हमारे चैनल में Add हो चुकी है!</i>"
+            f"✅ <i>यहां New Post हमारे चैनल में Add हो चुकी है!</i>"
         )
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎬 यहाँ से देखें / Download करें", url=link)]])
         for grp in connected_groups:
             if grp.get("notice_on", True):
                 try:
-                    await context.bot.send_message(chat_id=grp["_id"], text=notice_text, reply_markup=markup, parse_mode=ParseMode.HTML)
+                    raw_t = grp.get("delete_time")
+                    g_delay = 300 if raw_t is None else int(raw_t)
+                    notice_text = base_notice
+                    if g_delay > 0:
+                        notice_text += f"\n\n⏳ <i>यह नोटिस {format_seconds(g_delay)} में अपने आप डिलीट हो जाएगा।</i>"
+                    sent_notice = await context.bot.send_message(
+                        chat_id=grp["_id"],
+                        text=notice_text,
+                        reply_markup=markup,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    if g_delay > 0:
+                        asyncio.create_task(delete_later(context.bot, grp["_id"], [sent_notice.message_id], g_delay))
                 except Exception:
                     pass
 
