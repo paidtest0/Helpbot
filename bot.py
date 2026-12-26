@@ -18,7 +18,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -40,7 +40,7 @@ PORT = int(os.environ.get("PORT", 8000))
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
-main_client = MongoClient(MONGO_URI)
+main_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
 main_db = main_client["movie_search_bot_v2"]
 bot_cfg_col = main_db["bot_config"]
 auth_users_col = main_db["authorized_users"]
@@ -52,6 +52,7 @@ db_clients = {OWNER_ID: main_client}
 user_input_state = {}
 import_states = {}
 index_states = {}
+conflict_count = 0
 
 IGNORE_WORDS = {
     "hi", "hii", "hello", "hey", "ok", "okay", "hmm", "hm", "yes", "no",
@@ -94,7 +95,7 @@ def get_tenant_db(tenant_owner_id: int):
     if not doc or not doc.get("mongo_uri"):
         return None
     try:
-        client = MongoClient(doc["mongo_uri"], serverSelectionTimeoutMS=5000)
+        client = MongoClient(doc["mongo_uri"], serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
         db_clients[tenant_owner_id] = client
         return client["movie_search_bot_user"]
     except Exception:
@@ -102,7 +103,7 @@ def get_tenant_db(tenant_owner_id: int):
 
 
 def _test_mongo_sync(uri: str):
-    client = MongoClient(uri, serverSelectionTimeoutMS=5000)
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
     client.admin.command("ping")
     return client
 
@@ -175,8 +176,18 @@ async def safe_edit(target, text: str, markup=None):
             link_preview_options=NO_PREVIEW,
         )
     except BadRequest as e:
-        if "message is not modified" not in str(e).lower():
-            raise
+        err = str(e).lower()
+        if "message is not modified" in err:
+            return
+        if "message can't be edited" in err or "message to edit not found" in err:
+            await target.chat.send_message(
+                text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=NO_PREVIEW,
+            )
+            return
+        raise
 
 
 async def is_user_joined(bot, channel_id: int, user_id: int) -> bool:
@@ -247,10 +258,7 @@ async def reply_assistant_only(update: Update, context: ContextTypes.DEFAULT_TYP
 # ================= PM PANEL BUILDERS =================
 def build_main_menu(user_id: int, user_name: str):
     has_db = (user_id == OWNER_ID) or (user_dbs_col.find_one({"_id": user_id}) is not None)
-    if user_id == OWNER_ID:
-        my_groups = list(group_routes_col.find({}))
-    else:
-        my_groups = list(group_routes_col.find({"owner_id": user_id}))
+    my_groups = list(group_routes_col.find({} if user_id == OWNER_ID else {"owner_id": user_id}))
 
     role = "👑 Bot Owner" if user_id == OWNER_ID else "✅ Approved User"
     db_txt = "✅ Connected" if has_db else "❌ सेट नहीं है"
@@ -444,7 +452,6 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply_assistant_only(update, context)
         return
 
-    # Agar Anonymous Admin ban kar /connect bheja jaye to warn karein
     if user.id == 1087968824:
         sent = await msg.reply_text("⚠️ कृपया Group में <b>Anonymous Mode</b> बंद करके अपने असली अकाउंट से <code>/connect</code> चलाएं।", parse_mode=ParseMode.HTML)
         asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], 15))
@@ -814,7 +821,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if isinstance(msg.forward_origin, MessageOriginChannel) and msg.forward_origin.chat.id == cid:
                 end_id = msg.forward_origin.message_id
             elif msg.text:
-                m = re.search(r"/(\d+)$", msg.text.strip())
+                m = re.search(r"/(\d+)(?:\?.*)?$", msg.text.strip())
                 if m:
                     end_id = int(m.group(1))
                 else:
@@ -1053,7 +1060,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
     try:
-        # --- Group Force-Sub & Suggestions ---
         if data.startswith("fsub:") or data.startswith("sug:"):
             parts = data.split(":")
             action = parts[0]
@@ -1112,7 +1118,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await answer_once(f"😔 '{sug_query}' भी अभी चैनल में उपलब्ध नहीं है।", True)
             return
 
-        # --- DM Check Callbacks ---
         if data == "dm:fsub":
             g_cfg = get_global_cfg()
             if await is_user_joined(context.bot, g_cfg.get("update_channel_id"), user.id):
@@ -1143,7 +1148,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await answer_once("🔐 पहले Owner से Permission लें!", True)
             return
 
-        # --- PM Main Menu ---
         if data in ("dm:home", "dm:cancel"):
             user_input_state.pop(user.id, None)
             await answer_once()
@@ -1187,11 +1191,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if data == "dm:groups":
             await answer_once()
-            if user.id == OWNER_ID:
-                my_groups = list(group_routes_col.find({}))
-            else:
-                my_groups = list(group_routes_col.find({"owner_id": user.id}))
-
+            my_groups = list(group_routes_col.find({} if user.id == OWNER_ID else {"owner_id": user.id}))
             if not my_groups:
                 await safe_edit(
                     cb.message,
@@ -1219,7 +1219,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit(cb.message, "👥 <b>अपना Group चुनें:</b>", InlineKeyboardMarkup(btns))
             return
 
-        # --- Owner Panel ---
         if data.startswith("own:"):
             if user.id != OWNER_ID:
                 await answer_once("❌ यह सिर्फ Owner के लिए है!", True)
@@ -1270,7 +1269,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await answer_once("कोई Indexing नहीं चल रही।")
             return
 
-        # --- Group Control Callbacks ---
         parts = data.split(":")
         gid = int(parts[-1]) if parts[-1].lstrip("-").isdigit() else None
         if gid is None:
@@ -1443,11 +1441,37 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Exception while handling an update:", exc_info=context.error)
+    global conflict_count
+    err = context.error
+
+    if isinstance(err, Conflict):
+        conflict_count += 1
+        logger.warning("Conflict error (%s): %s", conflict_count, err)
+        if conflict_count == 3:
+            try:
+                await context.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(
+                        "🚨 <b>आपका Bot 2 जगह एक साथ चल रहा है!</b>\n\n"
+                        "इसे तुरंत ठीक करने के लिए:\n"
+                        "1️⃣ <b>@BotFather</b> में जाकर <b>Revoke current token</b> करें और नया Token Koyeb में डालें।\n"
+                        "2️⃣ <b>Koyeb</b> में चेक करें कि सिर्फ <b>1 Service</b> और <b>1 Instance</b> ही चल रहा हो।"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        return
+
+    if isinstance(err, NetworkError):
+        logger.warning("Network error: %s", err)
+        return
+
+    logger.error("Exception while handling an update:", exc_info=err)
     try:
         await context.bot.send_message(
             chat_id=OWNER_ID,
-            text=f"⚠️ <b>Bot Error Log:</b>\n<code>{html.escape(str(context.error)[:300])}</code>",
+            text=f"⚠️ <b>Bot Error Log:</b>\n<code>{html.escape(str(err)[:300])}</code>",
             parse_mode=ParseMode.HTML,
         )
     except Exception:
@@ -1468,5 +1492,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_pm_input))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, search_in_group))
 
-    print("🚀 Fixed Button-Based Pro Bot chalu ho gaya hai!")
+    print("🚀 Final Smooth Pro Bot chalu ho gaya hai!")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
