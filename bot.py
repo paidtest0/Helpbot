@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import threading
 import urllib.request
@@ -39,6 +40,10 @@ PORT = int(os.environ.get("PORT", 8000))
 # =========================================================
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+DEFAULT_PAID_MSG = (
+    "💎 <b>High Quality (HD / 720p / 1080p / 4K)</b> मूवीज़ हमारे <b>Paid Membership</b> में उपलब्ध हैं!\n"
+    "कृपया हाई-क्वालिटी के लिए हमारे <b>Admin</b> से रिक्वेस्ट करें।"
+)
 
 main_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
 main_db = main_client["movie_search_bot_v2"]
@@ -54,10 +59,47 @@ import_states = {}
 index_states = {}
 conflict_count = 0
 
-IGNORE_WORDS = {
-    "hi", "hii", "hello", "hey", "ok", "okay", "hmm", "hm", "yes", "no",
-    "thanks", "thank you", "thnx", "bhai", "bro", "good morning", "good night",
-    "kaise ho", "kya hal hai", "send", "please", "pls", "plz"
+# ================= SMART HINGLISH DICTIONARIES =================
+GREETING_WORDS = {
+    "hi", "hii", "hiii", "hello", "helo", "hey", "namaste", "namaskar",
+    "good", "morning", "night", "evening", "afternoon", "kaise", "kaisa",
+    "haal", "hal", "wassup", "sup", "hlo"
+}
+
+CASUAL_WORDS = {"ok", "okay", "hmm", "hm", "yes", "no", "haa", "haan", "ji", "acha", "achha", "thik", "theek", "fine", "sahi"}
+
+THANKS_WORDS = {"thanks", "thank", "thnx", "tq", "tqs", "shukriya", "dhanyawad", "mast", "nice", "awesome", "badhiya", "op", "love"}
+
+AUDIO_KEYWORDS = {"awaz", "aawaz", "avaaz", "voice", "sound", "audio", "volume", "sunai", "mute", "language", "bhasha", "track", "dual"}
+
+VIDEO_KEYWORDS = {"chal", "play", "player", "video", "buffering", "buffer", "ruk", "black", "corrupt", "format", "vlc", "mx", "chalti", "chl"}
+
+DOWNLOAD_KEYWORDS = {"download", "kaise", "open", "khul", "problem", "error", "kaam", "issue", "join"}
+
+HURRY_KEYWORDS = {"jaldi", "fast", "kab", "late", "wait", "waiting", "aayegi", "aayega", "abhi", "kitna"}
+
+QUALITY_KEYWORDS = {"hd", "720", "720p", "1080", "1080p", "4k", "2k", "uhd", "bluray", "quality", "print", "fhd", "fullhd"}
+
+SUGGEST_KEYWORDS = {"batao", "btao", "suggest", "achhi", "acchi", "best", "konsi", "kaunsi"}
+
+REQUEST_FILLERS = {
+    "bhai", "bro", "bhaiya", "yaar", "yrr", "yr", "dost", "sir", "ji", "admin", "owner", "bot",
+    "please", "pls", "plz", "plzz", "plzzz", "kindly", "help",
+    "movie", "movies", "film", "films", "cinema", "picture", "pic", "series", "webseries", "web",
+    "do", "de", "dedo", "dijiye", "dena", "bhejo", "bhej", "send", "upload", "add", "daalo", "dalo", "diye",
+    "chahiye", "chiye", "cahiye", "chaie", "chahie", "mujhe", "mujhko", "hame", "humko", "koi", "ek",
+    "me", "mein", "main", "m", "ke", "ka", "ki", "ko", "se", "pe", "par", "aur", "or", "ya", "wo", "woh", "ye", "yeh",
+    "hai", "hain", "ho", "h", "na", "kya", "kaise", "aise", "vaise", "waisi", "aisi", "jaisa", "jaise",
+    "karo", "krdo", "kardo", "kar", "kr", "jaldi", "fast", "abhi", "turant", "link", "links",
+    "wala", "wali", "wale", "batao", "btao", "milegi", "milega", "mil", "skti", "sakti", "sakta", "kuch", "kuchh", "sab",
+    "nahi", "nhi", "aa", "rhi", "rahi", "raha", "rha", "diya", "bhi", "to", "iss", "is", "poster"
+}
+
+EXTRA_LANG_QUALITY = {
+    "hindi", "hindie", "hind", "dubbed", "dub", "dual", "audio", "english", "eng", "south",
+    "tamil", "telugu", "malayalam", "kannada", "punjabi", "bhojpuri", "marathi",
+    "hd", "full", "480p", "720p", "720", "1080p", "1080", "4k", "2k", "uhd", "cam", "hdcam",
+    "print", "original", "part", "quality", "fhd", "fullhd", "bluray"
 }
 
 
@@ -65,7 +107,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Button Pro Movie Bot is Alive!")
+        self.wfile.write(b"A-to-Z Smart Movie Bot is Alive!")
 
     def log_message(self, format, *args):
         return
@@ -293,11 +335,12 @@ def build_group_panel(tdb, cfg: dict):
     fsub_on = bool(cfg.get("force_sub", False)) and bool(cfg.get("channel_link"))
     del_nf = bool(cfg.get("del_notfound", False))
     notice_on = bool(cfg.get("notice_on", True))
+    smart_talk = bool(cfg.get("smart_talk", True))
     raw_time = cfg.get("delete_time")
     dtime = format_seconds(300 if raw_time is None else raw_time)
     ad_txt = str(cfg.get("ad_text") or "").strip()
-    admins_list = cfg.get("admins") or []
-    adm_cnt = len(admins_list)
+    paid_txt = str(cfg.get("paid_msg") or "").strip()
+    adm_cnt = len(cfg.get("admins") or [])
 
     text = (
         f"⚙️ <b>Group Settings: {html.escape(str(cfg.get('title') or 'Group'))}</b>\n\n"
@@ -309,6 +352,8 @@ def build_group_panel(tdb, cfg: dict):
         f"🔗 Join Link: {html.escape(str(cfg.get('channel_link') or 'सेट नहीं'))}\n"
         f"🗑️ Not-Found Delete: <b>{'ON ✅' if del_nf else 'OFF ❌'}</b>\n"
         f"📢 New Movie Notice: <b>{'ON ✅' if notice_on else 'OFF ❌'}</b>\n"
+        f"🤖 Smart Talk: <b>{'ON ✅' if smart_talk else 'OFF ❌'}</b>\n"
+        f"💎 Paid Msg: {'Custom सेट ✅' if paid_txt else 'Default सेट ✅'}\n"
         f"📣 Ad/Promo: {html.escape(ad_txt[:40]) if ad_txt else 'कोई नहीं'}\n"
         f"👮 DM Alert Admins: <b>{adm_cnt}</b>"
     )
@@ -324,6 +369,10 @@ def build_group_panel(tdb, cfg: dict):
         ],
         [
             InlineKeyboardButton(f"📢 Movie Notice: {'ON' if notice_on else 'OFF'}", callback_data=f"gtog:not:{gid}"),
+            InlineKeyboardButton(f"🤖 Smart Talk: {'ON' if smart_talk else 'OFF'}", callback_data=f"gtog:talk:{gid}"),
+        ],
+        [
+            InlineKeyboardButton("💎 Paid Membership", callback_data=f"gset:paid:{gid}"),
             InlineKeyboardButton("📣 Set Ad / Promo", callback_data=f"gset:ad:{gid}"),
         ],
         [
@@ -566,6 +615,8 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "delete_time": 300,
                 "del_notfound": True,
                 "notice_on": True,
+                "smart_talk": True,
+                "paid_msg": "",
                 "ad_text": "",
             },
         },
@@ -819,6 +870,13 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("✅ आपका Ad/Promo मैसेज सेट हो गया!", reply_markup=back_btn)
             return
 
+        if action == "g_paid":
+            pmsg = (msg.text or "").strip()
+            tdb["groups"].update_one({"_id": gid}, {"$set": {"paid_msg": pmsg}})
+            user_input_state.pop(user.id, None)
+            await msg.reply_text("✅ आपका Paid Membership मैसेज सेट हो गया!", reply_markup=back_btn)
+            return
+
         if action == "g_addadmin":
             uid, name = None, "Admin"
             if isinstance(msg.forward_origin, MessageOriginUser):
@@ -907,7 +965,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
 
-# ================= CHANNEL UPDATES & GROUP SEARCH =================
+# ================= CHANNEL UPDATES & ADMIN DM ALERTS =================
 async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_new = update.channel_post is not None
     post = update.channel_post or update.edited_channel_post
@@ -936,7 +994,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         base_notice = (
             f"📢 <b>नया अपडेट (New Added)!</b>\n\n"
             f"🎬 <b>{html.escape(preview)}</b>\n\n"
-            f"✅ <i>यहां New Post हमारे चैनल में Add हो चुकी है!</i>"
+            f"✅ <i>यह Post हमारे चैनल में Add हो चुकी है!</i>"
         )
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎬 यहाँ से देखें / Download करें", url=link)]])
         for grp in connected_groups:
@@ -959,26 +1017,47 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
                     pass
 
 
-async def notify_admins_dm(bot, group_cfg: dict, query: str, requester):
+async def notify_admins_dm(bot, group_cfg: dict, query: str, requester, photo_file_id: str = None):
     admins = group_cfg.get("admins") or []
     if not admins and group_cfg.get("owner_id"):
         admins = [{"user_id": group_cfg["owner_id"], "name": "Admin"}]
 
-    dm_text = (
-        f"📩 <b>नई Movie/Series Request!</b>\n\n"
-        f"🎬 <b>नाम:</b> <code>{html.escape(query)}</code>\n"
-        f"👥 <b>ग्रुप:</b> {html.escape(str(group_cfg.get('title') or 'Group'))}\n"
-        f"👤 <b>यूज़र:</b> <a href='tg://user?id={requester.id}'>{html.escape(requester.first_name or 'User')}</a>\n\n"
-        f"❌ यह अभी चैनल में उपलब्ध नहीं है। कृपया इसे चैनल में Add कर दें!"
-    )
+    g_title = html.escape(str(group_cfg.get("title") or "Group"))
+    req_link = f"<a href='tg://user?id={requester.id}'>{html.escape(requester.first_name or 'User')}</a>"
+
+    if photo_file_id:
+        dm_text = (
+            f"📸 <b>नया Google Poster / Screenshot Request!</b>\n\n"
+            f"👥 <b>ग्रुप:</b> {g_title}\n"
+            f"👤 <b>यूज़र:</b> {req_link}\n"
+            f"💬 <b>कैप्शन:</b> {html.escape(query or 'कोई नाम नहीं लिखा')}\n\n"
+            f"कृपया इस पोस्टर की मूवी चैनल में Add कर दें!"
+        )
+    else:
+        dm_text = (
+            f"📩 <b>नई Movie/Series Request!</b>\n\n"
+            f"🎬 <b>नाम:</b> <code>{html.escape(query)}</code>\n"
+            f"👥 <b>ग्रुप:</b> {g_title}\n"
+            f"👤 <b>यूज़र:</b> {req_link}\n\n"
+            f"❌ यह अभी चैनल में उपलब्ध नहीं है। कृपया इसे चैनल में Add कर दें!"
+        )
+
     for adm in admins:
         try:
-            await bot.send_message(chat_id=adm["user_id"], text=dm_text, parse_mode=ParseMode.HTML)
+            if photo_file_id:
+                await bot.send_photo(chat_id=adm["user_id"], photo=photo_file_id, caption=dm_text, parse_mode=ParseMode.HTML)
+            else:
+                await bot.send_message(chat_id=adm["user_id"], text=dm_text, parse_mode=ParseMode.HTML)
         except Exception:
             pass
 
 
-def build_found_response(query: str, results: list, group_cfg: dict):
+def get_paid_text(group_cfg: dict) -> str:
+    custom = str(group_cfg.get("paid_msg") or "").strip()
+    return html.escape(custom) if custom else DEFAULT_PAID_MSG
+
+
+def build_found_response(query: str, results: list, group_cfg: dict, smart_tip: bool = False, ask_quality: bool = False):
     raw_time = group_cfg.get("delete_time")
     delay = 300 if raw_time is None else int(raw_time)
     ad_text = str(group_cfg.get("ad_text") or "").strip()
@@ -987,7 +1066,16 @@ def build_found_response(query: str, results: list, group_cfg: dict):
         first_line = item["title"].split("\n")[0].strip()
         buttons.append([InlineKeyboardButton(text=f"🎬 {first_line[:45]}{'...' if len(first_line) > 45 else ''}", url=item["link"])])
 
-    text = f"✅ <b>'{html.escape(query)}'</b> के लिए नीचे दिए गए रिजल्ट मिले हैं 👇"
+    if smart_tip:
+        text = (
+            f"💡 <i>दोस्त, अगली बार सिर्फ मूवी का नाम लिखें (जैसे: <code>{html.escape(query)}</code>)—'दो/भेजो/हिंदी में' मत लिखें!</i>\n\n"
+            f"✅ <b>'{html.escape(query)}'</b> के लिए नीचे रिजल्ट मिले हैं 👇"
+        )
+    else:
+        text = f"✅ <b>'{html.escape(query)}'</b> के लिए नीचे दिए गए रिजल्ट मिले हैं 👇"
+
+    if ask_quality:
+        text += f"\n\n{get_paid_text(group_cfg)}"
     if ad_text:
         text += f"\n\n📢 {html.escape(ad_text)}"
     if delay > 0:
@@ -995,7 +1083,7 @@ def build_found_response(query: str, results: list, group_cfg: dict):
     return text, InlineKeyboardMarkup(buttons)
 
 
-async def build_not_found_response(tdb, group_id: int, user_id: int, user_msg_id: int, query: str, group_cfg: dict):
+async def build_not_found_response(tdb, group_id: int, user_id: int, user_msg_id: int, query: str, group_cfg: dict, ask_quality: bool = False):
     suggestions = await get_google_suggestions(query)
     key = f"s:{group_id}:{user_id}:{user_msg_id}"
     if suggestions:
@@ -1013,13 +1101,17 @@ async def build_not_found_response(tdb, group_id: int, user_id: int, user_msg_id
     raw_time = group_cfg.get("delete_time")
     delay = 300 if raw_time is None else int(raw_time)
     ad_text = str(group_cfg.get("ad_text") or "").strip()
+
     text = (
         f"😔 माफ़ कीजिए, <b>'{html.escape(query)}'</b> अभी चैनल पर उपलब्ध नहीं है।\n\n"
         f"📌 <b>कृपया एक बार Spelling और नाम सही से जांच लें:</b>\n"
         f"• ऊपर <b>Google Suggestion</b> या नीचे Google बटन से सही नाम चेक करें।\n"
-        f"• Movie/Series का नाम <b>Year (साल)</b> के साथ लिखें (जैसे: <i>Pushpa 2 2024</i>)।\n\n"
-        f"📩 <i>आपकी रिक्वेस्ट हमारे एडमिन्स को पर्सनल में भेज दी गई है। जैसे ही यह चैनल में जुड़ेगी, ग्रुप में नोटिस आ जाएगा!</i>"
+        f"• Movie/Series का नाम <b>Year (साल)</b> के साथ लिखें (जैसे: <i>Pushpa 2 2024</i>)।\n"
+        f"• या इस मूवी का <b>Google Poster / Screenshot</b> यहाँ भेज दें।\n\n"
+        f"📩 <i>आपकी रिक्वेस्ट हमारे एडमिन्स को पर्सनल में भेज दी गई है!</i>"
     )
+    if ask_quality:
+        text += f"\n\n{get_paid_text(group_cfg)}"
     if ad_text:
         text += f"\n\n📢 {html.escape(ad_text)}"
     if delay > 0 and group_cfg.get("del_notfound", False):
@@ -1038,14 +1130,13 @@ async def unknown_group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], 15))
 
 
+# ================= SMART GROUP HANDLER (A-TO-Z) =================
 async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
         return
     if msg.from_user and msg.from_user.is_bot and msg.from_user.id != 1087968824:
         return
-
-    logger.info("GROUP MSG: chat=%s user=%s text=%s", msg.chat_id, msg.from_user.id if msg.from_user else None, (msg.text or msg.caption or "")[:30])
 
     route = group_routes_col.find_one({"_id": msg.chat_id})
     if not route:
@@ -1057,16 +1148,93 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not cfg:
         return
 
-    query = (msg.text or msg.caption or "").strip()
-    if not query or len(query) < 3 or query.lower() in IGNORE_WORDS:
-        return
-
     raw_time = cfg.get("delete_time")
     delay = 300 if raw_time is None else int(raw_time)
+    auto_del_chat = delay if delay > 0 else 45
+    smart_talk = bool(cfg.get("smart_talk", True))
     chan_id = cfg["channel_id"]
     uid = msg.from_user.id if msg.from_user else 0
-    uname = msg.from_user.first_name if msg.from_user else "User"
+    uname = html.escape(msg.from_user.first_name if msg.from_user else "दोस्त")
 
+    query = (msg.text or msg.caption or "").strip()
+
+    # 1. Google Poster / Screenshot Photo Handler
+    if msg.photo:
+        photo_id = msg.photo[-1].file_id
+        clean_words = re.sub(r"[^\w\s]|_", " ", query.lower()).strip().split()
+        core_words = [w for w in clean_words if w not in REQUEST_FILLERS]
+        non_lang_words = [w for w in core_words if w not in EXTRA_LANG_QUALITY]
+
+        # Agar photo ke caption mein movie ka naam likha hai to pehle search karein
+        if non_lang_words:
+            for q_try in (query, " ".join(core_words), " ".join(non_lang_words)):
+                if q_try and len(q_try) >= 2:
+                    results = smart_search(tdb, chan_id, q_try)
+                    if results:
+                        text, markup = build_found_response(q_try, results, cfg)
+                        sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+                        if delay > 0:
+                            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
+                        return
+
+        # Poster/Screenshot ko sidha Admins ke DM mein bhejna + User ko reply
+        if msg.from_user:
+            asyncio.create_task(notify_admins_dm(context.bot, cfg, query, msg.from_user, photo_file_id=photo_id))
+
+        poster_replies = [
+            f"📸 <b>{uname}</b>, आपका Google Poster / Screenshot मिल गया है!\n✅ इसे हमारे <b>Admins</b> को भेज दिया गया है—जल्द ही मूवी चैनल में Add हो जाएगी।",
+            f"🖼️ बढ़िया <b>{uname}</b>! पोस्टर देखने के बाद हमारे Admins मूवी अपलोड कर देंगे। जैसे ही आएगी, ग्रुप में अपने आप नोटिस आ जाएगा!",
+        ]
+        reply_txt = random.choice(poster_replies)
+        if not non_lang_words:
+            reply_txt += "\n\n💡 <i>अगर आपको इस मूवी का नाम भी पता है, तो कृपया नाम लिखकर भी भेज दें!</i>"
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Main Channel Join रखें", url=cfg["channel_link"])]]) if cfg.get("channel_link") else None
+        sent_msg = await msg.reply_text(reply_txt, reply_markup=markup, parse_mode=ParseMode.HTML)
+        if delay > 0:
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
+        return
+
+    if not query:
+        return
+
+    clean_words = re.sub(r"[^\w\s]|_", " ", query.lower()).strip().split()
+    if not clean_words:
+        return
+    word_set = set(clean_words)
+
+    # 2. Conversational Greetings / Thanks / Casual Chat (Varied Replies!)
+    if smart_talk:
+        if len(clean_words) <= 4 and (word_set & THANKS_WORDS) and all(w in (THANKS_WORDS | REQUEST_FILLERS | GREETING_WORDS | CASUAL_WORDS) for w in clean_words):
+            replies = [
+                f"😊 आपका बहुत-बहुत स्वागत है <b>{uname}</b>! कोई और Movie/Series चाहिए तो बस नाम लिख दें।",
+                f"🙌 मोस्ट वेलकम <b>{uname}</b>! एन्जॉय कीजिए और अगली मूवी के लिए बस नाम भेज दीजिए।",
+                f"❤️ खुशी हुई सुनकर <b>{uname}</b>! कभी भी कोई मूवी चाहिए हो तो मुझे बताएं।",
+            ]
+            sent = await msg.reply_text(random.choice(replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], min(auto_del_chat, 20)))
+            return
+
+        if len(clean_words) <= 4 and all(w in (GREETING_WORDS | REQUEST_FILLERS) for w in clean_words) and (word_set & GREETING_WORDS):
+            replies = [
+                f"👋 नमस्ते <b>{uname}</b>! बताइए आज कौन-सी Movie या Series देखनी है?",
+                f"😊 हेलो <b>{uname}</b>! मैं एकदम बढ़िया हूँ—आपको जो Movie चाहिए उसका नाम + Year लिख दीजिए!",
+                f"🎬 स्वागत है <b>{uname}</b>! अपनी पसंदीदा Movie या Web Series का नाम लिखें, मैं तुरंत लिंक लाता हूँ।",
+            ]
+            sent = await msg.reply_text(random.choice(replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], min(auto_del_chat, 25)))
+            return
+
+        if len(clean_words) <= 3 and all(w in (CASUAL_WORDS | REQUEST_FILLERS) for w in clean_words) and (word_set & CASUAL_WORDS):
+            replies = [
+                f"👍 जी <b>{uname}</b>! कोई Movie या Series चाहिए तो बस उसका नाम लिखें।",
+                f"😊 बिल्कुल <b>{uname}</b>! किसी मूवी का इंतज़ार हो या नाम ढूँढना हो तो मुझे बताएं।",
+                f"🎬 ठीक है दोस्त <b>{uname}</b>! जब भी कोई मूवी देखनी हो, नाम यहाँ लिख दीजिएगा।",
+            ]
+            sent = await msg.reply_text(random.choice(replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], min(auto_del_chat, 20)))
+            return
+
+    # 3. Force-Sub Check
     if cfg.get("force_sub") and cfg.get("channel_link") and uid != 1087968824:
         if not await is_user_joined(context.bot, chan_id, uid):
             key = f"f:{msg.chat_id}:{uid}:{msg.message_id}"
@@ -1076,7 +1244,7 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("🔄 Join कर लिया, Link दो", callback_data=f"fsub:{msg.chat_id}:{uid}:{msg.message_id}")],
             ]
             sent_msg = await msg.reply_text(
-                f"🔒 <b>{html.escape(uname)}</b>, Movie/Series के लिंक देखने के लिए पहले हमारा <b>Main Channel Join</b> करना ज़रूरी है!",
+                f"🔒 <b>{uname}</b>, Movie/Series के लिंक या मदद पाने के लिए पहले हमारा <b>Main Channel Join</b> करना ज़रूरी है!",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 parse_mode=ParseMode.HTML,
             )
@@ -1084,19 +1252,145 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
             return
 
+    asked_quality = bool(word_set & QUALITY_KEYWORDS)
+
+    # 4. Pass 1: Direct Search
     results = smart_search(tdb, chan_id, query)
     if results:
-        text, markup = build_found_response(query, results, cfg)
+        text, markup = build_found_response(query, results, cfg, smart_tip=False, ask_quality=asked_quality)
         sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
         if delay > 0:
             asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
-    else:
-        text, markup = await build_not_found_response(tdb, msg.chat_id, uid, msg.message_id, query, cfg)
-        sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
-        if msg.from_user:
-            asyncio.create_task(notify_admins_dm(context.bot, cfg, query, msg.from_user))
-        if delay > 0 and cfg.get("del_notfound", False):
-            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
+        return
+
+    # 5. Pass 2: Smart Filler Stripping
+    core_words = [w for w in clean_words if w not in REQUEST_FILLERS]
+    non_lang_words = [w for w in core_words if w not in EXTRA_LANG_QUALITY]
+
+    if smart_talk:
+        for candidate_words in (core_words, non_lang_words):
+            cand = " ".join(candidate_words).strip()
+            if cand and len(cand) >= 2 and cand != query.lower():
+                results = smart_search(tdb, chan_id, cand)
+                if results:
+                    text, markup = build_found_response(cand, results, cfg, smart_tip=True, ask_quality=asked_quality)
+                    sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+                    if delay > 0:
+                        asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
+                    return
+
+        # 6. Smart Help Intents (Audio/Voice, Video Play, Download, Quality/Paid, Hurry, Suggest, Junk)
+
+        # 6A. Audio / Voice / Language Problem
+        if word_set & AUDIO_KEYWORDS:
+            audio_replies = [
+                (
+                    f"🎧 <b>{uname}</b>, अगर वीडियो में <b>आवाज़ (Audio/Voice) नहीं आ रही</b> या भाषा बदलनी है:\n\n"
+                    f"1️⃣ Telegram के प्लेयर की जगह वीडियो को <b>MX Player</b> या <b>VLC Player</b> में चलाएं।\n"
+                    f"2️⃣ प्लेयर में ऊपर बने <b>Audio (🎵)</b> बटन पर टैप करके <b>Hindi</b> चुनें।\n"
+                    f"3️⃣ MKV फाइलों में आवाज़ न आए तो <b>VLC Media Player</b> का इस्तेमाल करें—100% आवाज़ आएगी!"
+                ),
+                (
+                    f"🔊 <b>{uname}</b>, आवाज़/भाषा की दिक्कत के लिए:\n\n"
+                    f"• फ़ाइल को पूरा डाउनलोड करके <b>VLC Player</b> या <b>MX Player</b> से खोलें।\n"
+                    f"• Audio Track ऑप्शन में जाकर अपनी भाषा (<b>Hindi / English</b>) सेलेक्ट करें।"
+                ),
+            ]
+            sent_msg = await msg.reply_text(random.choice(audio_replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6B. Video Not Playing / Buffering Problem
+        if (word_set & VIDEO_KEYWORDS) and (word_set & {"nahi", "nhi", "problem", "issue", "error", "kaise", "play", "vlc", "mx", "ruk", "black", "corrupt"}):
+            vid_replies = [
+                (
+                    f"▶️ <b>{uname}</b>, अगर <b>वीडियो चल नहीं रही है</b> या अटक रही है:\n\n"
+                    f"1️⃣ वीडियो को पहले पूरा डाउनलोड होने दें (आधी डाउनलोड फ़ाइल नहीं चलती)।\n"
+                    f"2️⃣ <b>Play Store</b> से <b>VLC Player</b> या <b>MX Player</b> इंस्टॉल करके उसमें चलाएं।\n"
+                    f"3️⃣ इंटरनेट स्लो होने पर Telegram में वीडियो बफर हो सकता है—फ़ाइल Save करके प्लेयर में खोलें!"
+                ),
+            ]
+            sent_msg = await msg.reply_text(vid_replies[0], parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6C. Download / Link Issue
+        if (word_set & DOWNLOAD_KEYWORDS) and len(non_lang_words) <= 2:
+            dl_replies = [
+                (
+                    f"📥 <b>{uname}</b>, मूवी डाउनलोड करने का आसान तरीका:\n\n"
+                    f"1️⃣ सबसे पहले हमारे <b>Main Channel</b> को Join करें।\n"
+                    f"2️⃣ ग्रुप में सिर्फ मूवी का नाम लिखें -> जो बटन आएगा उस पर क्लिक करें।\n"
+                    f"3️⃣ सीधे चैनल की पोस्ट खुल जाएगी, वहां डाउनलोड आइकन (⬇️) दबाएं!"
+                ),
+                (
+                    f"🔗 <b>{uname}</b>, अगर लिंक नहीं खुल रही तो पहले चेक करें कि आपने हमारा <b>Main Channel Join</b> किया है या नहीं—Join करने के बाद लिंक तुरंत खुलेगी!"
+                ),
+            ]
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Main Channel Join करें", url=cfg["channel_link"])]]) if cfg.get("channel_link") else None
+            sent_msg = await msg.reply_text(random.choice(dl_replies), reply_markup=markup, parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6D. Quality Only Demand (HD / 720p / 1080p / 4K without movie name) -> Paid Membership
+        if asked_quality and len(non_lang_words) == 0:
+            sent_msg = await msg.reply_text(f"👋 <b>{uname}</b>,\n\n{get_paid_text(cfg)}", parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6E. Hurry / "Jaldi bhejo" / Waiting
+        if (word_set & HURRY_KEYWORDS) and len(non_lang_words) <= 1:
+            hurry_replies = [
+                f"⏳ थोड़ा सब्र रखें <b>{uname}</b>! आपकी रिक्वेस्ट Admins तक पहुँच चुकी है—जैसे ही अच्छी फाइल अपलोड होगी, ग्रुप में अपने आप नोटिस आ जाएगा!",
+                f"🚀 <b>{uname}</b>, हमारे Admins नई मूवी अपलोड करने में लगे हुए हैं! थोड़ा इंतज़ार करें, अपलोड होते ही आपको ग्रुप में लिंक मिल जाएगा।",
+                f"😊 बिल्कुल <b>{uname}</b>! बस थोड़ा-सा इंतज़ार कीजिए—Admin फ्री होते ही आपकी मूवी चैनल में Add कर देंगे।",
+            ]
+            sent_msg = await msg.reply_text(random.choice(hurry_replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6F. Movie Suggestion ("koi achhi movie batao")
+        if (word_set & SUGGEST_KEYWORDS) and len(non_lang_words) <= 1:
+            sug_replies = [
+                f"🎬 <b>{uname}</b>, हमारे चैनल पर रोज़ नई-नई Movies और Series आती हैं! नीचे चैनल खोलकर अपनी पसंद की मूवी चुन लें, या नाम लिखकर पूछें।",
+                f"🍿 दोस्त <b>{uname}</b>, आप चैनल में जाकर लेटेस्ट रिलीज़ देख सकते हैं! या किसी खास मूवी का नाम लिखें, मैं तुरंत दे दूँगा।",
+            ]
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Channel में Movies देखें", url=cfg["channel_link"])]]) if cfg.get("channel_link") else None
+            sent_msg = await msg.reply_text(random.choice(sug_replies), reply_markup=markup, parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+        # 6G. Pure Junk / No Movie Name (Varied Friendly Guidance!)
+        if len(non_lang_words) == 0:
+            junk_replies = [
+                (
+                    f"🤖 अरे <b>{uname}</b>, ऐसे नहीं दोस्त! 😅\n"
+                    f"आपने <i>'{html.escape(query)}'</i> लिखा है—पर <b>Movie का नाम</b> तो बताया ही नहीं!\n\n"
+                    f"📌 <b>सही तरीका:</b> सिर्फ मूवी का नाम + Year लिखें (जैसे: <code>Pushpa 2 2024</code>) या उसका <b>Google Poster</b> भेजें!"
+                ),
+                (
+                    f"😊 <b>{uname}</b>, मुझे समझ नहीं आया कि आपको कौन-सी मूवी चाहिए!\n\n"
+                    f"✅ कृपया <i>'ये मूवी दो / हिंदी में दो'</i> की जगह सिर्फ <b>Movie या Series का नाम</b> लिखें (जैसे: <code>Mirzapur Season 3</code>)।"
+                ),
+                (
+                    f"🎬 हेलो <b>{uname}</b>! अगर आपको कोई मूवी चाहिए तो उसका <b>सही नाम</b> या <b>Google Screenshot/Poster</b> यहाँ भेज दें—मैं और हमारे एडमिन्स तुरंत मदद करेंगे!"
+                ),
+            ]
+            sent_msg = await msg.reply_text(random.choice(junk_replies), parse_mode=ParseMode.HTML)
+            asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], auto_del_chat))
+            return
+
+    # 7. Genuine Movie Not Found -> Google Suggestions + Paid Note (if quality asked) + Admin DM
+    clean_req = " ".join(core_words) if (smart_talk and core_words) else query
+    if len(clean_req) < 2:
+        return
+
+    text, markup = await build_not_found_response(tdb, msg.chat_id, uid, msg.message_id, clean_req, cfg, ask_quality=asked_quality)
+    sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    if msg.from_user:
+        asyncio.create_task(notify_admins_dm(context.bot, cfg, clean_req, msg.from_user))
+    if delay > 0 and cfg.get("del_notfound", False):
+        asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
 
 
 # ================= ALL BUTTON CALLBACKS =================
@@ -1365,9 +1659,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit(cb.message, text, markup)
 
         elif data.startswith("gtog:"):
-            field_map = {"fsub": "force_sub", "nf": "del_notfound", "not": "notice_on"}
+            field_map = {"fsub": "force_sub", "nf": "del_notfound", "not": "notice_on", "talk": "smart_talk"}
             f = field_map[parts[1]]
-            default_v = True if f == "notice_on" else False
+            default_v = True if f in ("notice_on", "smart_talk") else False
             new_v = not bool(cfg.get(f, default_v))
             tdb["groups"].update_one({"_id": gid}, {"$set": {f: new_v}})
             cfg[f] = new_v
@@ -1448,10 +1742,36 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text, markup = build_group_panel(tdb, cfg)
             await safe_edit(cb.message, text, markup)
 
+        elif data.startswith("gset:paid:"):
+            await answer_once()
+            cur_p = str(cfg.get("paid_msg") or "").strip()
+            btns = [
+                [InlineKeyboardButton("✏️ Custom Paid Msg लिखें", callback_data=f"gpaid:cust:{gid}")],
+                [InlineKeyboardButton("🔄 Default Msg लगाएं", callback_data=f"gpaid:def:{gid}")],
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
+            ]
+            await safe_edit(
+                cb.message,
+                f"💎 <b>Paid Membership Message (HD/720p/1080p/4K मांगने पर दिखेगा):</b>\n\n{html.escape(cur_p) if cur_p else DEFAULT_PAID_MSG}",
+                InlineKeyboardMarkup(btns),
+            )
+
+        elif data.startswith("gpaid:cust:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_paid", "gid": gid}
+            await safe_edit(cb.message, "💎 अपना Paid Membership मैसेज लिखकर भेजें (जैसे रेट, Admin @username या जानकारी):", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
+
+        elif data.startswith("gpaid:def:"):
+            tdb["groups"].update_one({"_id": gid}, {"$set": {"paid_msg": ""}})
+            cfg["paid_msg"] = ""
+            await answer_once("🔄 Default Paid Message सेट हो गया!")
+            text, markup = build_group_panel(tdb, cfg)
+            await safe_edit(cb.message, text, markup)
+
         elif data.startswith("gadm:list:"):
             await answer_once()
             admins = cfg.get("admins") or []
-            txt = "👮 <b>DM Alert Admins:</b>\n<i>(Movie न मिलने पर इन्हें Personal DM जाएगा। हर Admin को एक बार बॉट में /start दबाना ज़रूरी है।)</i>\n\n"
+            txt = "👮 <b>DM Alert Admins:</b>\n<i>(Movie न मिलने पर और Poster भेजने पर इन्हें Personal DM जाएगा। हर Admin को एक बार बॉट में /start दबाना ज़रूरी है।)</i>\n\n"
             btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
             if admins:
                 for a in admins:
@@ -1560,5 +1880,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_pm_input))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, search_in_group))
 
-    print("🚀 Final Smooth Pro Bot chalu ho gaya hai!")
+    print("🚀 A-to-Z Smart Pro Bot chalu ho gaya hai!")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
