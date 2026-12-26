@@ -116,7 +116,8 @@ def is_user_authorized(user_id: int) -> bool:
     return auth_users_col.find_one({"_id": user_id}) is not None
 
 
-def format_seconds(sec: int) -> str:
+def format_seconds(sec) -> str:
+    sec = int(sec or 0)
     if sec <= 0:
         return "बंद (OFF)"
     if sec < 60:
@@ -179,15 +180,12 @@ async def safe_edit(target, text: str, markup=None):
         err = str(e).lower()
         if "message is not modified" in err:
             return
-        if "message can't be edited" in err or "message to edit not found" in err:
-            await target.chat.send_message(
-                text,
-                reply_markup=markup,
-                parse_mode=ParseMode.HTML,
-                link_preview_options=NO_PREVIEW,
-            )
-            return
-        raise
+        await target.chat.send_message(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+        )
 
 
 async def is_user_joined(bot, channel_id: int, user_id: int) -> bool:
@@ -292,12 +290,14 @@ def build_group_panel(tdb, cfg: dict):
     gid = cfg["_id"]
     cid = cfg["channel_id"]
     total_posts = tdb["posts"].count_documents({"channel_id": cid})
-    fsub_on = cfg.get("force_sub", False) and bool(cfg.get("channel_link"))
-    del_nf = cfg.get("del_notfound", False)
-    notice_on = cfg.get("notice_on", True)
-    dtime = format_seconds(cfg.get("delete_time", 300))
+    fsub_on = bool(cfg.get("force_sub", False)) and bool(cfg.get("channel_link"))
+    del_nf = bool(cfg.get("del_notfound", False))
+    notice_on = bool(cfg.get("notice_on", True))
+    raw_time = cfg.get("delete_time")
+    dtime = format_seconds(300 if raw_time is None else raw_time)
     ad_txt = str(cfg.get("ad_text") or "").strip()
-    adm_cnt = len(cfg.get("admins", []))
+    admins_list = cfg.get("admins") or []
+    adm_cnt = len(admins_list)
 
     text = (
         f"⚙️ <b>Group Settings: {html.escape(str(cfg.get('title') or 'Group'))}</b>\n\n"
@@ -432,6 +432,41 @@ async def start_or_help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
 
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    user = update.effective_user
+    if msg.chat.type == "private":
+        await start_or_help_cmd(update, context)
+        return
+
+    if not await is_chat_admin(context.bot, msg.chat.id, user.id, msg.sender_chat):
+        await reply_assistant_only(update, context)
+        return
+
+    route = group_routes_col.find_one({"_id": msg.chat.id})
+    bot_adm = "✅ Admin" if await is_chat_admin(context.bot, msg.chat.id, context.bot.id) else "❌ Admin नहीं है"
+    if not route:
+        txt = (
+            f"📊 <b>Group Status:</b>\n"
+            f"• Group ID: <code>{msg.chat.id}</code>\n"
+            f"• Bot Status: {bot_adm}\n"
+            f"• Channel Connection: ❌ <b>Connected नहीं है!</b>\n\n"
+            f"👉 जोड़ने के लिए अपने Channel से 1 पोस्ट यहाँ Forward करके Reply में <code>/connect</code> लिखें।"
+        )
+    else:
+        tdb = get_tenant_db(route["owner_id"])
+        cnt = tdb["posts"].count_documents({"channel_id": route["channel_id"]}) if tdb else 0
+        txt = (
+            f"📊 <b>Group Status:</b>\n"
+            f"• Group ID: <code>{msg.chat.id}</code>\n"
+            f"• Connected Channel: <code>{route['channel_id']}</code>\n"
+            f"• Bot Status: {bot_adm}\n"
+            f"• Channel Movies: <b>{cnt}</b>"
+        )
+    sent = await msg.reply_text(txt, parse_mode=ParseMode.HTML)
+    asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], 25))
+
+
 async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
@@ -509,7 +544,7 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     existing_g = tdb["groups"].find_one({"_id": msg.chat.id})
-    admins = existing_g.get("admins", []) if existing_g else []
+    admins = (existing_g.get("admins") or []) if existing_g else []
     if not any(a["user_id"] == user.id for a in admins):
         admins.append({"user_id": user.id, "name": user.first_name or "Admin"})
 
@@ -799,7 +834,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not uid:
                 await msg.reply_text("⚠️ सही `UserID Name` भेजें (जैसे `987654321 Rahul`) या उनका मैसेज Forward करें।", reply_markup=cancel_btn)
                 return
-            admins = [a for a in cfg.get("admins", []) if a["user_id"] != uid]
+            admins = [a for a in (cfg.get("admins") or []) if a["user_id"] != uid]
             admins.append({"user_id": uid, "name": name})
             tdb["groups"].update_one({"_id": gid}, {"$set": {"admins": admins}})
             user_input_state.pop(user.id, None)
@@ -913,7 +948,7 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def notify_admins_dm(bot, group_cfg: dict, query: str, requester):
-    admins = group_cfg.get("admins", [])
+    admins = group_cfg.get("admins") or []
     if not admins and group_cfg.get("owner_id"):
         admins = [{"user_id": group_cfg["owner_id"], "name": "Admin"}]
 
@@ -932,7 +967,8 @@ async def notify_admins_dm(bot, group_cfg: dict, query: str, requester):
 
 
 def build_found_response(query: str, results: list, group_cfg: dict):
-    delay = group_cfg.get("delete_time", 300)
+    raw_time = group_cfg.get("delete_time")
+    delay = 300 if raw_time is None else int(raw_time)
     ad_text = str(group_cfg.get("ad_text") or "").strip()
     buttons = []
     for item in results:
@@ -962,7 +998,8 @@ async def build_not_found_response(tdb, group_id: int, user_id: int, user_msg_id
         buttons.append([InlineKeyboardButton(f"✨ क्या आपका मतलब '{sug[:30]}' था?", callback_data=f"sug:{group_id}:{user_id}:{user_msg_id}:{idx}")])
     buttons.append([InlineKeyboardButton("🔍 Google पर सही Spelling देखें", url=f"https://www.google.com/search?q={quote_plus(query + ' movie')}")])
 
-    delay = group_cfg.get("delete_time", 300)
+    raw_time = group_cfg.get("delete_time")
+    delay = 300 if raw_time is None else int(raw_time)
     ad_text = str(group_cfg.get("ad_text") or "").strip()
     text = (
         f"😔 माफ़ कीजिए, <b>'{html.escape(query)}'</b> अभी चैनल पर उपलब्ध नहीं है।\n\n"
@@ -991,8 +1028,13 @@ async def unknown_group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    if not msg or msg.from_user.is_bot:
+    if not msg:
         return
+    if msg.from_user and msg.from_user.is_bot and msg.from_user.id != 1087968824:
+        return
+
+    logger.info("GROUP MSG: chat=%s user=%s text=%s", msg.chat_id, msg.from_user.id if msg.from_user else None, (msg.text or msg.caption or "")[:30])
+
     route = group_routes_col.find_one({"_id": msg.chat_id})
     if not route:
         return
@@ -1007,19 +1049,22 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query or len(query) < 3 or query.lower() in IGNORE_WORDS:
         return
 
-    delay = cfg.get("delete_time", 300)
+    raw_time = cfg.get("delete_time")
+    delay = 300 if raw_time is None else int(raw_time)
     chan_id = cfg["channel_id"]
+    uid = msg.from_user.id if msg.from_user else 0
+    uname = msg.from_user.first_name if msg.from_user else "User"
 
-    if cfg.get("force_sub") and cfg.get("channel_link"):
-        if not await is_user_joined(context.bot, chan_id, msg.from_user.id):
-            key = f"f:{msg.chat_id}:{msg.from_user.id}:{msg.message_id}"
+    if cfg.get("force_sub") and cfg.get("channel_link") and uid != 1087968824:
+        if not await is_user_joined(context.bot, chan_id, uid):
+            key = f"f:{msg.chat_id}:{uid}:{msg.message_id}"
             tdb["pending_searches"].update_one({"_id": key}, {"$set": {"query": query, "group_id": msg.chat_id, "user_msg_id": msg.message_id}}, upsert=True)
             buttons = [
                 [InlineKeyboardButton("📢 Join Channel (यहाँ जुड़ें)", url=cfg["channel_link"])],
-                [InlineKeyboardButton("🔄 Join कर लिया, Link दो", callback_data=f"fsub:{msg.chat_id}:{msg.from_user.id}:{msg.message_id}")],
+                [InlineKeyboardButton("🔄 Join कर लिया, Link दो", callback_data=f"fsub:{msg.chat_id}:{uid}:{msg.message_id}")],
             ]
             sent_msg = await msg.reply_text(
-                f"🔒 <b>{html.escape(msg.from_user.first_name)}</b>, Movie/Series के लिंक देखने के लिए पहले हमारा <b>Main Channel Join</b> करना ज़रूरी है!",
+                f"🔒 <b>{html.escape(uname)}</b>, Movie/Series के लिंक देखने के लिए पहले हमारा <b>Main Channel Join</b> करना ज़रूरी है!",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 parse_mode=ParseMode.HTML,
             )
@@ -1034,9 +1079,10 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if delay > 0:
             asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
     else:
-        text, markup = await build_not_found_response(tdb, msg.chat_id, msg.from_user.id, msg.message_id, query, cfg)
+        text, markup = await build_not_found_response(tdb, msg.chat_id, uid, msg.message_id, query, cfg)
         sent_msg = await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
-        asyncio.create_task(notify_admins_dm(context.bot, cfg, query, msg.from_user))
+        if msg.from_user:
+            asyncio.create_task(notify_admins_dm(context.bot, cfg, query, msg.from_user))
         if delay > 0 and cfg.get("del_notfound", False):
             asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], delay))
 
@@ -1049,6 +1095,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = cb.from_user
     data = cb.data or ""
     answered = False
+    logger.info("CALLBACK: data=%s user=%s chat=%s", data, user.id, cb.message.chat_id if cb.message else None)
 
     async def answer_once(txt=None, alert=False):
         nonlocal answered
@@ -1071,9 +1118,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tdb = get_tenant_db(route["owner_id"]) if route else None
             cfg = tdb["groups"].find_one({"_id": group_id}) if tdb else None
             if not cfg:
-                await answer_once()
+                await answer_once("⚠️ ग्रुप डेटा नहीं मिला।", True)
                 return
-            delay = cfg.get("delete_time", 300)
+            raw_time = cfg.get("delete_time")
+            delay = 300 if raw_time is None else int(raw_time)
 
             if action == "fsub":
                 if not await is_user_joined(context.bot, cfg["channel_id"], user.id):
@@ -1203,11 +1251,24 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if len(my_groups) == 1:
                 gr = my_groups[0]
                 tdb = get_tenant_db(gr["owner_id"])
-                cfg = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb else None
-                if cfg:
-                    text, markup = build_group_panel(tdb, cfg)
-                    await safe_edit(cb.message, text, markup)
+                if tdb is None:
+                    await safe_edit(
+                        cb.message,
+                        "⚠️ इस ग्रुप के मालिक का MongoDB Database कनेक्ट नहीं हो रहा है। कृपया <b>Set My Database</b> चेक करें।",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]),
+                    )
                     return
+                cfg = tdb["groups"].find_one({"_id": gr["_id"]})
+                if not cfg:
+                    await safe_edit(
+                        cb.message,
+                        "⚠️ ग्रुप डेटा अधूरा है। कृपया ग्रुप में जाकर दोबारा <code>/connect</code> चलाएं।",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]),
+                    )
+                    return
+                text, markup = build_group_panel(tdb, cfg)
+                await safe_edit(cb.message, text, markup)
+                return
 
             btns = []
             for gr in my_groups:
@@ -1295,7 +1356,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             field_map = {"fsub": "force_sub", "nf": "del_notfound", "not": "notice_on"}
             f = field_map[parts[1]]
             default_v = True if f == "notice_on" else False
-            new_v = not cfg.get(f, default_v)
+            new_v = not bool(cfg.get(f, default_v))
             tdb["groups"].update_one({"_id": gid}, {"$set": {f: new_v}})
             cfg[f] = new_v
             await answer_once(f"✅ {'ON' if new_v else 'OFF'} कर दिया गया!")
@@ -1304,6 +1365,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data.startswith("gset:time:"):
             await answer_once()
+            raw_t = cfg.get("delete_time")
+            cur_t = format_seconds(300 if raw_t is None else raw_t)
             btns = [
                 [InlineKeyboardButton("30 सेकंड", callback_data=f"gtime:30:{gid}"), InlineKeyboardButton("1 मिनट", callback_data=f"gtime:60:{gid}")],
                 [InlineKeyboardButton("5 मिनट", callback_data=f"gtime:300:{gid}"), InlineKeyboardButton("10 मिनट", callback_data=f"gtime:600:{gid}")],
@@ -1311,7 +1374,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("✏️ Custom Time लिखें", callback_data=f"gtime:cust:{gid}")],
                 [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
             ]
-            await safe_edit(cb.message, f"⏱️ <b>Auto-Delete Time चुनें:</b>\nअभी: <b>{format_seconds(cfg.get('delete_time', 300))}</b>", InlineKeyboardMarkup(btns))
+            await safe_edit(cb.message, f"⏱️ <b>Auto-Delete Time चुनें:</b>\nअभी: <b>{cur_t}</b>", InlineKeyboardMarkup(btns))
 
         elif data.startswith("gtime:cust:"):
             await answer_once()
@@ -1375,7 +1438,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data.startswith("gadm:list:"):
             await answer_once()
-            admins = cfg.get("admins", [])
+            admins = cfg.get("admins") or []
             txt = "👮 <b>DM Alert Admins:</b>\n<i>(Movie न मिलने पर इन्हें Personal DM जाएगा। हर Admin को एक बार बॉट में /start दबाना ज़रूरी है।)</i>\n\n"
             btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
             if admins:
@@ -1395,7 +1458,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data.startswith("gadm:del:"):
             uid_del = int(parts[2])
-            admins = [a for a in cfg.get("admins", []) if a["user_id"] != uid_del]
+            admins = [a for a in (cfg.get("admins") or []) if a["user_id"] != uid_del]
             tdb["groups"].update_one({"_id": gid}, {"$set": {"admins": admins}})
             cfg["admins"] = admins
             await answer_once("🗑️ Admin हटा दिया गया!")
@@ -1437,7 +1500,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except Exception as e:
         logger.exception("Callback Error")
-        await answer_once(f"⚠️ Error: {str(e)[:100]}", True)
+        if not answered:
+            await answer_once(f"⚠️ Error: {str(e)[:100]}", True)
+        elif cb.message:
+            try:
+                await cb.message.reply_text(f"⚠️ <b>Button Error:</b> <code>{html.escape(str(e)[:250])}</code>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -1447,20 +1516,6 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     if isinstance(err, Conflict):
         conflict_count += 1
         logger.warning("Conflict error (%s): %s", conflict_count, err)
-        if conflict_count == 3:
-            try:
-                await context.bot.send_message(
-                    chat_id=OWNER_ID,
-                    text=(
-                        "🚨 <b>आपका Bot 2 जगह एक साथ चल रहा है!</b>\n\n"
-                        "इसे तुरंत ठीक करने के लिए:\n"
-                        "1️⃣ <b>@BotFather</b> में जाकर <b>Revoke current token</b> करें और नया Token Koyeb में डालें।\n"
-                        "2️⃣ <b>Koyeb</b> में चेक करें कि सिर्फ <b>1 Service</b> और <b>1 Instance</b> ही चल रहा हो।"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                )
-            except Exception:
-                pass
         return
 
     if isinstance(err, NetworkError):
@@ -1485,6 +1540,7 @@ if __name__ == "__main__":
     app.add_error_handler(global_error_handler)
 
     app.add_handler(CommandHandler(["start", "help"], start_or_help_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("connect", connect_cmd))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unknown_group_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
