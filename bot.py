@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import logging
 import os
 import re
 import threading
@@ -11,6 +12,7 @@ from pymongo import MongoClient
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     MessageOriginChannel,
     MessageOriginUser,
     Update,
@@ -26,12 +28,17 @@ from telegram.ext import (
     filters,
 )
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 # ================= ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 OWNER_ID = int(os.environ["OWNER_ID"].strip())
 MONGO_URI = os.environ["MONGO_URI"].strip()
 PORT = int(os.environ.get("PORT", 8000))
 # =========================================================
+
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 main_client = MongoClient(MONGO_URI)
 main_db = main_client["movie_search_bot_v2"]
@@ -42,7 +49,7 @@ group_routes_col = main_db["group_routes"]
 channel_routes_col = main_db["channel_routes"]
 
 db_clients = {OWNER_ID: main_client}
-user_input_state = {}  # user_id -> {"action": "...", "gid": ...}
+user_input_state = {}
 import_states = {}
 index_states = {}
 
@@ -53,7 +60,6 @@ IGNORE_WORDS = {
 }
 
 
-# Koyeb Health Check Server
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -74,7 +80,7 @@ def get_global_cfg():
     return {
         "update_channel_id": doc.get("update_channel_id"),
         "update_channel_link": doc.get("update_channel_link", ""),
-        "auth_mode": doc.get("auth_mode", True),  # Default ON: Owner se permission leni hogi
+        "auth_mode": doc.get("auth_mode", True),
     }
 
 
@@ -162,7 +168,12 @@ async def delete_later(bot, chat_id: int, message_ids: list[int], delay: int):
 
 async def safe_edit(target, text: str, markup=None):
     try:
-        await target.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        await target.edit_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+        )
     except BadRequest as e:
         if "message is not modified" not in str(e).lower():
             raise
@@ -219,7 +230,7 @@ async def get_google_suggestions(query: str) -> list[str]:
         return []
 
 
-# ================= GROUP ASSISTANT REPLY (NO CONTACT BUTTON) =================
+# ================= GROUP ASSISTANT REPLY =================
 async def reply_assistant_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
@@ -233,10 +244,13 @@ async def reply_assistant_only(update: Update, context: ContextTypes.DEFAULT_TYP
     asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent_msg.message_id], 20))
 
 
-# ================= PM PANEL BUILDERS (ALL BUTTONS) =================
+# ================= PM PANEL BUILDERS =================
 def build_main_menu(user_id: int, user_name: str):
     has_db = (user_id == OWNER_ID) or (user_dbs_col.find_one({"_id": user_id}) is not None)
-    my_groups = list(group_routes_col.find({"owner_id": user_id}))
+    if user_id == OWNER_ID:
+        my_groups = list(group_routes_col.find({}))
+    else:
+        my_groups = list(group_routes_col.find({"owner_id": user_id}))
 
     role = "👑 Bot Owner" if user_id == OWNER_ID else "✅ Approved User"
     db_txt = "✅ Connected" if has_db else "❌ सेट नहीं है"
@@ -274,17 +288,17 @@ def build_group_panel(tdb, cfg: dict):
     del_nf = cfg.get("del_notfound", False)
     notice_on = cfg.get("notice_on", True)
     dtime = format_seconds(cfg.get("delete_time", 300))
-    ad_txt = cfg.get("ad_text", "").strip()
+    ad_txt = str(cfg.get("ad_text") or "").strip()
     adm_cnt = len(cfg.get("admins", []))
 
     text = (
-        f"⚙️ <b>Group Settings: {html.escape(cfg.get('title', 'Group'))}</b>\n\n"
+        f"⚙️ <b>Group Settings: {html.escape(str(cfg.get('title') or 'Group'))}</b>\n\n"
         f"🆔 Group ID: <code>{gid}</code>\n"
         f"📢 Channel ID: <code>{cid}</code>\n"
         f"🎬 कुल Movies/Series: <b>{total_posts}</b>\n"
         f"⏱️ Auto-Delete: <b>{dtime}</b>\n"
         f"🔒 Force-Join: <b>{'ON ✅' if fsub_on else 'OFF ❌'}</b>\n"
-        f"🔗 Join Link: {html.escape(cfg.get('channel_link') or 'सेट नहीं')}\n"
+        f"🔗 Join Link: {html.escape(str(cfg.get('channel_link') or 'सेट नहीं'))}\n"
         f"🗑️ Not-Found Delete: <b>{'ON ✅' if del_nf else 'OFF ❌'}</b>\n"
         f"📢 New Movie Notice: <b>{'ON ✅' if notice_on else 'OFF ❌'}</b>\n"
         f"📣 Ad/Promo: {html.escape(ad_txt[:40]) if ad_txt else 'कोई नहीं'}\n"
@@ -327,7 +341,7 @@ def build_owner_panel():
         f"👑 <b>Owner Control Panel</b>\n\n"
         f"🔐 <b>Permission Lock (AuthMode):</b> {'ON ✅ (सिर्फ Allowed यूज़र्स)' if auth_on else 'OFF ❌ (कोई भी यूज़ कर सकता है)'}\n"
         f"📢 <b>Update Channel (DM Lock):</b> <code>{uchan or 'सेट नहीं'}</code>\n"
-        f"🔗 <b>Update Link:</b> {html.escape(ulink)}\n\n"
+        f"🔗 <b>Update Link:</b> {html.escape(str(ulink))}\n\n"
         f"📊 <b>Global Stats:</b>\n"
         f"• कुल Groups: <b>{group_routes_col.count_documents({})}</b>\n"
         f"• Approved Users: <b>{auth_users_col.count_documents({})}</b>\n"
@@ -386,7 +400,7 @@ async def check_dm_access(target_msg, user, bot) -> bool:
     return True
 
 
-# ================= ENTRY COMMANDS (/start, /help, /connect) =================
+# ================= ENTRY COMMANDS =================
 async def start_or_help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
@@ -407,7 +421,7 @@ async def start_or_help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text, markup = build_main_menu(user.id, user.first_name or "User")
-    await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
 
 async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -428,6 +442,12 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not await is_chat_admin(context.bot, msg.chat.id, user.id, msg.sender_chat):
         await reply_assistant_only(update, context)
+        return
+
+    # Agar Anonymous Admin ban kar /connect bheja jaye to warn karein
+    if user.id == 1087968824:
+        sent = await msg.reply_text("⚠️ कृपया Group में <b>Anonymous Mode</b> बंद करके अपने असली अकाउंट से <code>/connect</code> चलाएं।", parse_mode=ParseMode.HTML)
+        asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], 15))
         return
 
     if not is_user_authorized(user.id):
@@ -483,7 +503,7 @@ async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     existing_g = tdb["groups"].find_one({"_id": msg.chat.id})
     admins = existing_g.get("admins", []) if existing_g else []
-    if user.id != 1087968824 and not any(a["user_id"] == user.id for a in admins):
+    if not any(a["user_id"] == user.id for a in admins):
         admins.append({"user_id": user.id, "name": user.first_name or "Admin"})
 
     group_routes_col.update_one({"_id": msg.chat.id}, {"$set": {"owner_id": user.id, "channel_id": channel_id}}, upsert=True)
@@ -593,7 +613,7 @@ async def run_index_job(bot, tdb, user_id: int, dm_chat_id: int, gid: int, chann
         state["task"] = None
 
 
-# ================= DM INTERACTIVE TEXT & BATCH FORWARD HANDLER =================
+# ================= DM INPUT & BATCH FORWARD =================
 async def send_import_summary(bot, user_id: int):
     await asyncio.sleep(3)
     st = import_states.get(user_id)
@@ -616,7 +636,6 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     st = user_input_state.get(user.id)
 
-    # 1. Agar user kisi button ke jawab mein input bhej raha hai
     if st:
         action = st["action"]
         gid = st.get("gid")
@@ -710,11 +729,10 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ Update Channel सेट हो गया!\n🔗 {html.escape(ulink)}",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("👑 Owner Panel", callback_data="own:menu")]]),
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
+                link_preview_options=NO_PREVIEW,
             )
             return
 
-        # Group-specific inputs
         route = group_routes_col.find_one({"_id": gid}) if gid else None
         if not route or (route["owner_id"] != user.id and user.id != OWNER_ID):
             user_input_state.pop(user.id, None)
@@ -736,7 +754,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             tdb["groups"].update_one({"_id": gid}, {"$set": {"channel_link": link, "force_sub": True}})
             user_input_state.pop(user.id, None)
-            await msg.reply_text(f"✅ Join Link सेट हो गया और Force-Join ON कर दिया गया!", reply_markup=back_btn)
+            await msg.reply_text("✅ Join Link सेट हो गया और Force-Join ON कर दिया गया!", reply_markup=back_btn)
             return
 
         if action == "g_time":
@@ -745,7 +763,7 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if sec < 0:
                     raise ValueError
             except ValueError:
-                await msg.reply_text("⚠️ सही समय लिखें (जैसे: `30`, `5m`, `1h`, `0`)।", reply_markup=cancel_btn)
+                await msg.reply_text("⚠️ सही समय लिखें (जैसे: `30`, `5m`, `1h`, या `0` बंद करने के लिए)।", reply_markup=cancel_btn)
                 return
             tdb["groups"].update_one({"_id": gid}, {"$set": {"delete_time": sec}})
             user_input_state.pop(user.id, None)
@@ -816,7 +834,6 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # 2. Batch Forward Import (bina kisi active state ke)
     if isinstance(msg.forward_origin, MessageOriginChannel):
         chan_id = msg.forward_origin.chat.id
         c_route = channel_routes_col.find_one({"_id": chan_id})
@@ -844,9 +861,8 @@ async def handle_pm_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         st_imp["task"] = asyncio.create_task(send_import_summary(context.bot, user.id))
         return
 
-    # 3. Normal text in PM -> Show Main Menu
     text, markup = build_main_menu(user.id, user.first_name or "User")
-    await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await msg.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
 
 # ================= CHANNEL UPDATES & GROUP SEARCH =================
@@ -897,7 +913,7 @@ async def notify_admins_dm(bot, group_cfg: dict, query: str, requester):
     dm_text = (
         f"📩 <b>नई Movie/Series Request!</b>\n\n"
         f"🎬 <b>नाम:</b> <code>{html.escape(query)}</code>\n"
-        f"👥 <b>ग्रुप:</b> {html.escape(group_cfg.get('title', 'Group'))}\n"
+        f"👥 <b>ग्रुप:</b> {html.escape(str(group_cfg.get('title') or 'Group'))}\n"
         f"👤 <b>यूज़र:</b> <a href='tg://user?id={requester.id}'>{html.escape(requester.first_name or 'User')}</a>\n\n"
         f"❌ यह अभी चैनल में उपलब्ध नहीं है। कृपया इसे चैनल में Add कर दें!"
     )
@@ -910,7 +926,7 @@ async def notify_admins_dm(bot, group_cfg: dict, query: str, requester):
 
 def build_found_response(query: str, results: list, group_cfg: dict):
     delay = group_cfg.get("delete_time", 300)
-    ad_text = group_cfg.get("ad_text", "").strip()
+    ad_text = str(group_cfg.get("ad_text") or "").strip()
     buttons = []
     for item in results:
         first_line = item["title"].split("\n")[0].strip()
@@ -940,7 +956,7 @@ async def build_not_found_response(tdb, group_id: int, user_id: int, user_msg_id
     buttons.append([InlineKeyboardButton("🔍 Google पर सही Spelling देखें", url=f"https://www.google.com/search?q={quote_plus(query + ' movie')}")])
 
     delay = group_cfg.get("delete_time", 300)
-    ad_text = group_cfg.get("ad_text", "").strip()
+    ad_text = str(group_cfg.get("ad_text") or "").strip()
     text = (
         f"😔 माफ़ कीजिए, <b>'{html.escape(query)}'</b> अभी चैनल पर उपलब्ध नहीं है।\n\n"
         f"📌 <b>कृपया एक बार Spelling और नाम सही से जांच लें:</b>\n"
@@ -962,7 +978,7 @@ async def unknown_group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_chat_admin(context.bot, msg.chat.id, update.effective_user.id, msg.sender_chat):
         await reply_assistant_only(update, context)
     else:
-        sent = await msg.reply_text("🎛️ सभी Settings बॉट के <b>Personal DM</b> (`/start`) में बटन से कंट्रोल करें!", parse_mode=ParseMode.HTML)
+        sent = await msg.reply_text("🎛️ सभी Settings बॉट के <b>Personal DM</b> (<code>/start</code>) में बटन से कंट्रोल करें!", parse_mode=ParseMode.HTML)
         asyncio.create_task(delete_later(context.bot, msg.chat_id, [msg.message_id, sent.message_id], 15))
 
 
@@ -1021,409 +1037,436 @@ async def search_in_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ================= ALL BUTTON CALLBACKS =================
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cb = update.callback_query
-    user = cb.from_user
-    data = cb.data
-
-    # --- Group Force-Sub & Suggestions ---
-    if data.startswith("fsub:") or data.startswith("sug:"):
-        parts = data.split(":")
-        action = parts[0]
-        group_id, target_uid, user_msg_id = int(parts[1]), int(parts[2]), int(parts[3])
-        if user.id != target_uid:
-            await cb.answer("⚠️ यह बटन आपके लिए नहीं है! खुद Movie का नाम लिखें।", show_alert=True)
-            return
-        route = group_routes_col.find_one({"_id": group_id})
-        tdb = get_tenant_db(route["owner_id"]) if route else None
-        cfg = tdb["groups"].find_one({"_id": group_id}) if tdb else None
-        if not cfg:
-            await cb.answer()
-            return
-        delay = cfg.get("delete_time", 300)
-
-        if action == "fsub":
-            if not await is_user_joined(context.bot, cfg["channel_id"], user.id):
-                await cb.answer("❌ आपने अभी तक चैनल Join नहीं किया है! पहले Join करें।", show_alert=True)
-                return
-            key = f"f:{group_id}:{target_uid}:{user_msg_id}"
-            doc = tdb["pending_searches"].find_one({"_id": key})
-            if not doc:
-                await cb.answer("⏳ यह रिक्वेस्ट पुरानी हो चुकी है।", show_alert=True)
-                return
-            tdb["pending_searches"].delete_one({"_id": key})
-            await cb.answer("✅ चैनल Join करने के लिए धन्यवाद!")
-            results = smart_search(tdb, cfg["channel_id"], doc["query"])
-            if results:
-                text, markup = build_found_response(doc["query"], results, cfg)
-                await safe_edit(cb.message, text, markup)
-                if delay > 0:
-                    asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
-            else:
-                text, markup = await build_not_found_response(tdb, group_id, target_uid, user_msg_id, doc["query"], cfg)
-                await safe_edit(cb.message, text, markup)
-                asyncio.create_task(notify_admins_dm(context.bot, cfg, doc["query"], user))
-                if delay > 0 and cfg.get("del_notfound", False):
-                    asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
-        else:
-            idx = int(parts[4])
-            key = f"s:{group_id}:{target_uid}:{user_msg_id}"
-            doc = tdb["pending_searches"].find_one({"_id": key})
-            if not doc or idx >= len(doc.get("suggestions", [])):
-                await cb.answer("⏳ यह बटन पुराना हो चुका है।", show_alert=True)
-                return
-            sug_query = doc["suggestions"][idx]
-            results = smart_search(tdb, cfg["channel_id"], sug_query)
-            if results:
-                tdb["pending_searches"].delete_one({"_id": key})
-                await cb.answer("✅ सही स्पेलिंग मिल गई!")
-                text, markup = build_found_response(sug_query, results, cfg)
-                await safe_edit(cb.message, text, markup)
-                if delay > 0:
-                    asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
-            else:
-                await cb.answer(f"😔 '{sug_query}' भी अभी चैनल में उपलब्ध नहीं है।", show_alert=True)
+    if not cb:
         return
+    user = cb.from_user
+    data = cb.data or ""
+    answered = False
 
-    # --- DM Check Callbacks ---
-    if data == "dm:fsub":
-        g_cfg = get_global_cfg()
-        if await is_user_joined(context.bot, g_cfg.get("update_channel_id"), user.id):
-            await cb.answer("✅ Update Channel Join हो गया!")
+    async def answer_once(txt=None, alert=False):
+        nonlocal answered
+        if not answered:
+            answered = True
+            try:
+                await cb.answer(txt, show_alert=alert)
+            except Exception:
+                pass
+
+    try:
+        # --- Group Force-Sub & Suggestions ---
+        if data.startswith("fsub:") or data.startswith("sug:"):
+            parts = data.split(":")
+            action = parts[0]
+            group_id, target_uid, user_msg_id = int(parts[1]), int(parts[2]), int(parts[3])
+            if user.id != target_uid:
+                await answer_once("⚠️ यह बटन आपके लिए नहीं है! खुद Movie का नाम लिखें।", True)
+                return
+            route = group_routes_col.find_one({"_id": group_id})
+            tdb = get_tenant_db(route["owner_id"]) if route else None
+            cfg = tdb["groups"].find_one({"_id": group_id}) if tdb else None
+            if not cfg:
+                await answer_once()
+                return
+            delay = cfg.get("delete_time", 300)
+
+            if action == "fsub":
+                if not await is_user_joined(context.bot, cfg["channel_id"], user.id):
+                    await answer_once("❌ आपने अभी तक चैनल Join नहीं किया है! पहले Join करें।", True)
+                    return
+                key = f"f:{group_id}:{target_uid}:{user_msg_id}"
+                doc = tdb["pending_searches"].find_one({"_id": key})
+                if not doc:
+                    await answer_once("⏳ यह रिक्वेस्ट पुरानी हो चुकी है।", True)
+                    return
+                tdb["pending_searches"].delete_one({"_id": key})
+                await answer_once("✅ चैनल Join करने के लिए धन्यवाद!")
+                results = smart_search(tdb, cfg["channel_id"], doc["query"])
+                if results:
+                    text, markup = build_found_response(doc["query"], results, cfg)
+                    await safe_edit(cb.message, text, markup)
+                    if delay > 0:
+                        asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
+                else:
+                    text, markup = await build_not_found_response(tdb, group_id, target_uid, user_msg_id, doc["query"], cfg)
+                    await safe_edit(cb.message, text, markup)
+                    asyncio.create_task(notify_admins_dm(context.bot, cfg, doc["query"], user))
+                    if delay > 0 and cfg.get("del_notfound", False):
+                        asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
+            else:
+                idx = int(parts[4])
+                key = f"s:{group_id}:{target_uid}:{user_msg_id}"
+                doc = tdb["pending_searches"].find_one({"_id": key})
+                if not doc or idx >= len(doc.get("suggestions", [])):
+                    await answer_once("⏳ यह बटन पुराना हो चुका है।", True)
+                    return
+                sug_query = doc["suggestions"][idx]
+                results = smart_search(tdb, cfg["channel_id"], sug_query)
+                if results:
+                    tdb["pending_searches"].delete_one({"_id": key})
+                    await answer_once("✅ सही स्पेलिंग मिल गई!")
+                    text, markup = build_found_response(sug_query, results, cfg)
+                    await safe_edit(cb.message, text, markup)
+                    if delay > 0:
+                        asyncio.create_task(delete_later(context.bot, group_id, [user_msg_id, cb.message.message_id], delay))
+                else:
+                    await answer_once(f"😔 '{sug_query}' भी अभी चैनल में उपलब्ध नहीं है।", True)
+            return
+
+        # --- DM Check Callbacks ---
+        if data == "dm:fsub":
+            g_cfg = get_global_cfg()
+            if await is_user_joined(context.bot, g_cfg.get("update_channel_id"), user.id):
+                await answer_once("✅ Update Channel Join हो गया!")
+                if is_user_authorized(user.id):
+                    text, markup = build_main_menu(user.id, user.first_name or "User")
+                    await safe_edit(cb.message, text, markup)
+                else:
+                    await safe_edit(
+                        cb.message,
+                        f"🔐 अब Bot Owner से Permission लें!\n🆔 आपकी ID: <code>{user.id}</code>",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Permission Check करें", callback_data="dm:authcheck")]]),
+                    )
+            else:
+                await answer_once("❌ आपने अभी तक Update Channel Join नहीं किया है!", True)
+            return
+
+        if data == "dm:authcheck":
             if is_user_authorized(user.id):
+                await answer_once("✅ Permission मिल गई!")
                 text, markup = build_main_menu(user.id, user.first_name or "User")
                 await safe_edit(cb.message, text, markup)
             else:
-                await safe_edit(
-                    cb.message,
-                    f"🔐 अब Bot Owner से Permission लें!\n🆔 आपकी ID: <code>{user.id}</code>",
-                    InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Permission Check करें", callback_data="dm:authcheck")]]),
-                )
-        else:
-            await cb.answer("❌ आपने अभी तक Update Channel Join नहीं किया है!", show_alert=True)
-        return
+                await answer_once("⏳ अभी तक Owner ने आपकी ID को Permission नहीं दी है।", True)
+            return
 
-    if data == "dm:authcheck":
-        if is_user_authorized(user.id):
-            await cb.answer("✅ Permission मिल गई!")
+        if not is_user_authorized(user.id):
+            await answer_once("🔐 पहले Owner से Permission लें!", True)
+            return
+
+        # --- PM Main Menu ---
+        if data in ("dm:home", "dm:cancel"):
+            user_input_state.pop(user.id, None)
+            await answer_once()
             text, markup = build_main_menu(user.id, user.first_name or "User")
             await safe_edit(cb.message, text, markup)
-        else:
-            await cb.answer("⏳ अभी तक Owner ने आपकी ID को Permission नहीं दी है।", show_alert=True)
-        return
+            return
 
-    if not is_user_authorized(user.id):
-        await cb.answer("🔐 पहले Owner से Permission लें!", show_alert=True)
-        return
+        if data == "dm:guide":
+            await answer_once()
+            guide = (
+                "📖 <b>Bot इस्तेमाल करने की आसान Guide:</b>\n\n"
+                "<b>1️⃣ Database जोड़ें:</b> 'Set My Database' बटन से अपना Free MongoDB Atlas लिंक पेस्ट करें।\n"
+                "<b>2️⃣ Bot को Admin बनाएं:</b> अपने Movie Channel और Group दोनों में बॉट को Admin बनाएं (Group में Delete Messages की परमिशन दें)।\n"
+                "<b>3️⃣ Connect करें:</b> अपने Channel की 1 पोस्ट Group में Forward करके Reply में <code>/connect</code> लिखें।\n"
+                "<b>4️⃣ बाकी सब Buttons से सेट करें:</b> यहाँ 'My Group Settings' खोलें और 1-टैप में सब कुछ कंट्रोल करें!"
+            )
+            await safe_edit(cb.message, guide, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]))
+            return
 
-    # --- PM Main Menu Callbacks ---
-    if data in ("dm:home", "dm:cancel"):
-        user_input_state.pop(user.id, None)
-        await cb.answer()
-        text, markup = build_main_menu(user.id, user.first_name or "User")
-        await safe_edit(cb.message, text, markup)
-        return
+        if data == "dm:connecthelp":
+            await answer_once()
+            txt = (
+                "➕ <b>नया Group और Channel कैसे जोड़ें?</b>\n\n"
+                "1️⃣ अपने Movie Channel और Group दोनों में इस Bot को <b>Admin</b> बनाएं।\n"
+                "2️⃣ अपने Channel की कोई एक पोस्ट Group में Forward करें और उस पर Reply करके लिखें: <code>/connect</code>\n"
+                "3️⃣ बस! वापस यहाँ आकर <b>My Group Settings</b> बटन दबाएं।"
+            )
+            await safe_edit(cb.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]))
+            return
 
-    if data == "dm:guide":
-        await cb.answer()
-        guide = (
-            "📖 <b>Bot इस्तेमाल करने की आसान Guide:</b>\n\n"
-            "<b>1️⃣ Database जोड़ें:</b> 'Set My Database' बटन से अपना Free MongoDB Atlas लिंक पेस्ट करें।\n"
-            "<b>2️⃣ Bot को Admin बनाएं:</b> अपने Movie Channel और Group दोनों में बॉट को Admin बनाएं (Group में Delete Messages की परमिशन दें)।\n"
-            "<b>3️⃣ Connect करें:</b> अपने Channel की 1 पोस्ट Group में Forward करके Reply में <code>/connect</code> लिखें।\n"
-            "<b>4️⃣ बाकी सब Buttons से सेट करें:</b> यहाँ 'My Group Settings' खोलें और 1-टैप में Auto-Delete Time, Force-Join Link, Admins (DM Alert), Ad/Promo और Old Movies Index करें!"
-        )
-        await safe_edit(cb.message, guide, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]))
-        return
-
-    if data == "dm:connecthelp":
-        await cb.answer()
-        txt = (
-            "➕ <b>नया Group और Channel कैसे जोड़ें?</b>\n\n"
-            "1️⃣ अपने Movie Channel और Group दोनों में इस Bot को <b>Admin</b> बनाएं।\n"
-            "2️⃣ अपने Channel की कोई एक पोस्ट Group में Forward करें और उस पर Reply करके लिखें: <code>/connect</code>\n"
-            "3️⃣ बस! वापस यहाँ आकर <b>My Group Settings</b> बटन दबाएं।"
-        )
-        await safe_edit(cb.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]))
-        return
-
-    if data == "dm:setdb":
-        await cb.answer()
-        user_input_state[user.id] = {"action": "setdb"}
-        await safe_edit(
-            cb.message,
-            "🗄️ <b>अपना MongoDB Connection String यहाँ लिखकर भेजें:</b>\n\n"
-            "उदाहरण: <code>mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true</code>\n"
-            "<i>(ध्यान रहे: MongoDB Atlas -> Network Access में 0.0.0.0/0 Allow होना चाहिए।)</i>",
-            InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dm:cancel")]]),
-        )
-        return
-
-    if data == "dm:groups":
-        await cb.answer()
-        my_groups = list(group_routes_col.find({"owner_id": user.id}))
-        if not my_groups:
+        if data == "dm:setdb":
+            await answer_once()
+            user_input_state[user.id] = {"action": "setdb"}
             await safe_edit(
                 cb.message,
-                "📭 अभी आपका कोई भी Group जुड़ा नहीं है! पहले 'Connect Group' के स्टेप्स फॉलो करें।",
-                InlineKeyboardMarkup([[InlineKeyboardButton("➕ Connect Group", callback_data="dm:connecthelp")], [InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]),
+                "🗄️ <b>अपना MongoDB Connection String यहाँ लिखकर भेजें:</b>\n\n"
+                "उदाहरण: <code>mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true</code>",
+                InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="dm:cancel")]]),
             )
             return
-        tdb = get_tenant_db(user.id)
-        if len(my_groups) == 1 and tdb is not None:
-            cfg = tdb["groups"].find_one({"_id": my_groups[0]["_id"]})
-            if cfg:
-                text, markup = build_group_panel(tdb, cfg)
-                await safe_edit(cb.message, text, markup)
+
+        if data == "dm:groups":
+            await answer_once()
+            if user.id == OWNER_ID:
+                my_groups = list(group_routes_col.find({}))
+            else:
+                my_groups = list(group_routes_col.find({"owner_id": user.id}))
+
+            if not my_groups:
+                await safe_edit(
+                    cb.message,
+                    "📭 अभी आपका कोई भी Group जुड़ा नहीं है! पहले 'Connect Group' के स्टेप्स फॉलो करें।",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("➕ Connect Group", callback_data="dm:connecthelp")], [InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")]]),
+                )
                 return
-        btns = []
-        for gr in my_groups:
-            gdoc = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb else None
-            gname = gdoc.get("title", str(gr["_id"])) if gdoc else str(gr["_id"])
-            btns.append([InlineKeyboardButton(f"⚙️ {gname}", callback_data=f"grp:{gr['_id']}")])
-        btns.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")])
-        await safe_edit(cb.message, "👥 <b>अपना Group चुनें:</b>", InlineKeyboardMarkup(btns))
-        return
 
-    # --- Owner Panel Callbacks ---
-    if data.startswith("own:"):
-        if user.id != OWNER_ID:
-            await cb.answer("❌ यह सिर्फ Owner के लिए है!", show_alert=True)
+            if len(my_groups) == 1:
+                gr = my_groups[0]
+                tdb = get_tenant_db(gr["owner_id"])
+                cfg = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb else None
+                if cfg:
+                    text, markup = build_group_panel(tdb, cfg)
+                    await safe_edit(cb.message, text, markup)
+                    return
+
+            btns = []
+            for gr in my_groups:
+                tdb = get_tenant_db(gr["owner_id"])
+                gdoc = tdb["groups"].find_one({"_id": gr["_id"]}) if tdb else None
+                gname = str(gdoc.get("title") or gr["_id"]) if gdoc else str(gr["_id"])
+                btns.append([InlineKeyboardButton(f"⚙️ {gname}", callback_data=f"grp:{gr['_id']}")])
+            btns.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="dm:home")])
+            await safe_edit(cb.message, "👥 <b>अपना Group चुनें:</b>", InlineKeyboardMarkup(btns))
             return
-        if data == "own:menu":
-            await cb.answer()
-            text, markup = build_owner_panel()
-            await safe_edit(cb.message, text, markup)
-        elif data == "own:togauth":
-            cur = get_global_cfg()["auth_mode"]
-            bot_cfg_col.update_one({"_id": "global"}, {"$set": {"auth_mode": not cur}}, upsert=True)
-            await cb.answer(f"Permission Lock {'OFF' if cur else 'ON'} हो गया!")
-            text, markup = build_owner_panel()
-            await safe_edit(cb.message, text, markup)
-        elif data == "own:allow":
-            await cb.answer()
-            user_input_state[user.id] = {"action": "own_allow"}
-            await safe_edit(cb.message, "✅ उस User की <b>User ID</b> भेजें (या उनका मैसेज यहाँ Forward करें) जिसे एक्सेस देना है:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]))
-        elif data == "own:disallow":
-            await cb.answer()
-            user_input_state[user.id] = {"action": "own_disallow"}
-            await safe_edit(cb.message, "❌ उस User की <b>User ID</b> भेजें जिसका एक्सेस हटाना है:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]))
-        elif data == "own:list":
-            await cb.answer()
-            users = list(auth_users_col.find())
-            txt = "👥 <b>Allowed Users List:</b>\n\n" + ("\n".join([f"• <code>{u['_id']}</code>" for u in users]) if users else "कोई नहीं।")
-            await safe_edit(cb.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Owner Panel", callback_data="own:menu")]]))
-        elif data == "own:setupd":
-            await cb.answer()
-            user_input_state[user.id] = {"action": "own_setupd"}
-            await safe_edit(
-                cb.message,
-                "📢 अपने Update Channel की ID और Link इस तरह भेजें:\n<code>-1001234567890 https://t.me/YourUpdateChannel</code>",
-                InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]),
-            )
-        elif data == "own:clrupd":
-            bot_cfg_col.update_one({"_id": "global"}, {"$unset": {"update_channel_id": "", "update_channel_link": ""}})
-            await cb.answer("🗑️ Update Channel हटा दिया गया!")
-            text, markup = build_owner_panel()
-            await safe_edit(cb.message, text, markup)
-        return
 
-    # --- Indexing Stop ---
-    if data == "gidx:stop":
-        if index_states.get(user.id, {}).get("running"):
-            index_states[user.id]["running"] = False
-            await cb.answer("🛑 Indexing रोकी जा रही है...")
-        else:
-            await cb.answer("कोई Indexing नहीं चल रही।")
-        return
+        # --- Owner Panel ---
+        if data.startswith("own:"):
+            if user.id != OWNER_ID:
+                await answer_once("❌ यह सिर्फ Owner के लिए है!", True)
+                return
+            if data == "own:menu":
+                await answer_once()
+                text, markup = build_owner_panel()
+                await safe_edit(cb.message, text, markup)
+            elif data == "own:togauth":
+                cur = get_global_cfg()["auth_mode"]
+                bot_cfg_col.update_one({"_id": "global"}, {"$set": {"auth_mode": not cur}}, upsert=True)
+                await answer_once(f"Permission Lock {'OFF' if cur else 'ON'} हो गया!")
+                text, markup = build_owner_panel()
+                await safe_edit(cb.message, text, markup)
+            elif data == "own:allow":
+                await answer_once()
+                user_input_state[user.id] = {"action": "own_allow"}
+                await safe_edit(cb.message, "✅ उस User की <b>User ID</b> भेजें (या उनका मैसेज यहाँ Forward करें) जिसे एक्सेस देना है:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]))
+            elif data == "own:disallow":
+                await answer_once()
+                user_input_state[user.id] = {"action": "own_disallow"}
+                await safe_edit(cb.message, "❌ उस User की <b>User ID</b> भेजें जिसका एक्सेस हटाना है:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]))
+            elif data == "own:list":
+                await answer_once()
+                users = list(auth_users_col.find())
+                txt = "👥 <b>Allowed Users List:</b>\n\n" + ("\n".join([f"• <code>{u['_id']}</code>" for u in users]) if users else "कोई नहीं।")
+                await safe_edit(cb.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Owner Panel", callback_data="own:menu")]]))
+            elif data == "own:setupd":
+                await answer_once()
+                user_input_state[user.id] = {"action": "own_setupd"}
+                await safe_edit(
+                    cb.message,
+                    "📢 अपने Update Channel की ID और Link इस तरह भेजें:\n<code>-1001234567890 https://t.me/YourUpdateChannel</code>",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="own:menu")]]),
+                )
+            elif data == "own:clrupd":
+                bot_cfg_col.update_one({"_id": "global"}, {"$unset": {"update_channel_id": "", "update_channel_link": ""}})
+                await answer_once("🗑️ Update Channel हटा दिया गया!")
+                text, markup = build_owner_panel()
+                await safe_edit(cb.message, text, markup)
+            return
 
-    # --- Group Control Callbacks ---
-    parts = data.split(":")
-    gid = int(parts[-1]) if parts[-1].lstrip("-").isdigit() else None
-    if gid is None:
-        await cb.answer()
-        return
+        if data == "gidx:stop":
+            if index_states.get(user.id, {}).get("running"):
+                index_states[user.id]["running"] = False
+                await answer_once("🛑 Indexing रोकी जा रही है...")
+            else:
+                await answer_once("कोई Indexing नहीं चल रही।")
+            return
 
-    route = group_routes_col.find_one({"_id": gid})
-    if not route or (route["owner_id"] != user.id and user.id != OWNER_ID):
-        await cb.answer("❌ एक्सेस नहीं है।", show_alert=True)
-        return
-    tdb = get_tenant_db(route["owner_id"])
-    cfg = tdb["groups"].find_one({"_id": gid}) if tdb else None
-    if not cfg:
-        await cb.answer("❌ ग्रुप डेटा नहीं मिला।", show_alert=True)
-        return
+        # --- Group Control Callbacks ---
+        parts = data.split(":")
+        gid = int(parts[-1]) if parts[-1].lstrip("-").isdigit() else None
+        if gid is None:
+            await answer_once()
+            return
 
-    if data.startswith("grp:"):
-        user_input_state.pop(user.id, None)
-        await cb.answer()
-        text, markup = build_group_panel(tdb, cfg)
-        await safe_edit(cb.message, text, markup)
+        route = group_routes_col.find_one({"_id": gid})
+        if not route or (route["owner_id"] != user.id and user.id != OWNER_ID):
+            await answer_once("❌ एक्सेस नहीं है।", True)
+            return
+        tdb = get_tenant_db(route["owner_id"])
+        cfg = tdb["groups"].find_one({"_id": gid}) if tdb else None
+        if not cfg:
+            await answer_once("❌ ग्रुप डेटा नहीं मिला।", True)
+            return
 
-    elif data.startswith("gtog:"):
-        field_map = {"fsub": "force_sub", "nf": "del_notfound", "not": "notice_on"}
-        f = field_map[parts[1]]
-        default_v = True if f == "notice_on" else False
-        new_v = not cfg.get(f, default_v)
-        tdb["groups"].update_one({"_id": gid}, {"$set": {f: new_v}})
-        cfg[f] = new_v
-        await cb.answer(f"✅ {'ON' if new_v else 'OFF'} कर दिया गया!")
-        text, markup = build_group_panel(tdb, cfg)
-        await safe_edit(cb.message, text, markup)
-
-    elif data.startswith("gset:time:"):
-        await cb.answer()
-        btns = [
-            [InlineKeyboardButton("30 सेकंड", callback_data=f"gtime:30:{gid}"), InlineKeyboardButton("1 मिनट", callback_data=f"gtime:60:{gid}")],
-            [InlineKeyboardButton("5 मिनट", callback_data=f"gtime:300:{gid}"), InlineKeyboardButton("10 मिनट", callback_data=f"gtime:600:{gid}")],
-            [InlineKeyboardButton("1 घंटा", callback_data=f"gtime:3600:{gid}"), InlineKeyboardButton("बंद (OFF)", callback_data=f"gtime:0:{gid}")],
-            [InlineKeyboardButton("✏️ Custom Time लिखें", callback_data=f"gtime:cust:{gid}")],
-            [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
-        ]
-        await safe_edit(cb.message, f"⏱️ <b>Auto-Delete Time चुनें:</b>\nअभी: <b>{format_seconds(cfg.get('delete_time', 300))}</b>", InlineKeyboardMarkup(btns))
-
-    elif data.startswith("gtime:cust:"):
-        await cb.answer()
-        user_input_state[user.id] = {"action": "g_time", "gid": gid}
-        await safe_edit(cb.message, "✏️ समय लिखकर भेजें (जैसे `30`, `5m`, `1h`, या `0` बंद करने के लिए):", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
-
-    elif data.startswith("gtime:"):
-        sec = int(parts[1])
-        tdb["groups"].update_one({"_id": gid}, {"$set": {"delete_time": sec}})
-        cfg["delete_time"] = sec
-        await cb.answer(f"⏱️ {format_seconds(sec)} सेट हो गया!")
-        text, markup = build_group_panel(tdb, cfg)
-        await safe_edit(cb.message, text, markup)
-
-    elif data.startswith("gset:link:"):
-        await cb.answer()
-        btns = [
-            [InlineKeyboardButton("⚡ Auto Link बनाएं", callback_data=f"glink:auto:{gid}")],
-            [InlineKeyboardButton("✏️ Custom Link भेजें", callback_data=f"glink:cust:{gid}")],
-            [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
-        ]
-        await safe_edit(cb.message, f"🔗 <b>Channel Join Link:</b>\nअभी: {html.escape(cfg.get('channel_link') or 'सेट नहीं')}", InlineKeyboardMarkup(btns))
-
-    elif data.startswith("glink:auto:"):
-        try:
-            chat = await context.bot.get_chat(cfg["channel_id"])
-            link = f"https://t.me/{chat.username}" if chat.username else await context.bot.export_chat_invite_link(cfg["channel_id"])
-            tdb["groups"].update_one({"_id": gid}, {"$set": {"channel_link": link, "force_sub": True}})
-            cfg["channel_link"], cfg["force_sub"] = link, True
-            await cb.answer("✅ Auto Link सेट हो गया!")
+        if data.startswith("grp:"):
+            user_input_state.pop(user.id, None)
+            await answer_once()
             text, markup = build_group_panel(tdb, cfg)
             await safe_edit(cb.message, text, markup)
-        except Exception as e:
-            await cb.answer(f"❌ Error: {str(e)[:80]}", show_alert=True)
 
-    elif data.startswith("glink:cust:"):
-        await cb.answer()
-        user_input_state[user.id] = {"action": "g_link", "gid": gid}
-        await safe_edit(cb.message, "✏️ अपने चैनल का Invite Link या `@Username` भेजें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
+        elif data.startswith("gtog:"):
+            field_map = {"fsub": "force_sub", "nf": "del_notfound", "not": "notice_on"}
+            f = field_map[parts[1]]
+            default_v = True if f == "notice_on" else False
+            new_v = not cfg.get(f, default_v)
+            tdb["groups"].update_one({"_id": gid}, {"$set": {f: new_v}})
+            cfg[f] = new_v
+            await answer_once(f"✅ {'ON' if new_v else 'OFF'} कर दिया गया!")
+            text, markup = build_group_panel(tdb, cfg)
+            await safe_edit(cb.message, text, markup)
 
-    elif data.startswith("gset:ad:"):
-        await cb.answer()
-        btns = [
-            [InlineKeyboardButton("✏️ नया Ad / Promo लिखें", callback_data=f"gad:cust:{gid}")],
-            [InlineKeyboardButton("🗑️ Ad हटाएं", callback_data=f"gad:off:{gid}")],
-            [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
-        ]
-        await safe_edit(cb.message, f"📣 <b>Ad / Promo:</b>\nअभी: {html.escape(cfg.get('ad_text') or 'कोई नहीं')}", InlineKeyboardMarkup(btns))
+        elif data.startswith("gset:time:"):
+            await answer_once()
+            btns = [
+                [InlineKeyboardButton("30 सेकंड", callback_data=f"gtime:30:{gid}"), InlineKeyboardButton("1 मिनट", callback_data=f"gtime:60:{gid}")],
+                [InlineKeyboardButton("5 मिनट", callback_data=f"gtime:300:{gid}"), InlineKeyboardButton("10 मिनट", callback_data=f"gtime:600:{gid}")],
+                [InlineKeyboardButton("1 घंटा", callback_data=f"gtime:3600:{gid}"), InlineKeyboardButton("बंद (OFF)", callback_data=f"gtime:0:{gid}")],
+                [InlineKeyboardButton("✏️ Custom Time लिखें", callback_data=f"gtime:cust:{gid}")],
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
+            ]
+            await safe_edit(cb.message, f"⏱️ <b>Auto-Delete Time चुनें:</b>\nअभी: <b>{format_seconds(cfg.get('delete_time', 300))}</b>", InlineKeyboardMarkup(btns))
 
-    elif data.startswith("gad:cust:"):
-        await cb.answer()
-        user_input_state[user.id] = {"action": "g_ad", "gid": gid}
-        await safe_edit(cb.message, "✏️ अपना Ad/Promo मैसेज लिखकर भेजें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
+        elif data.startswith("gtime:cust:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_time", "gid": gid}
+            await safe_edit(cb.message, "✏️ समय लिखकर भेजें (जैसे `30`, `5m`, `1h`, या `0` बंद करने के लिए):", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
 
-    elif data.startswith("gad:off:"):
-        tdb["groups"].update_one({"_id": gid}, {"$set": {"ad_text": ""}})
-        cfg["ad_text"] = ""
-        await cb.answer("🗑️ Ad हटा दिया गया!")
-        text, markup = build_group_panel(tdb, cfg)
-        await safe_edit(cb.message, text, markup)
+        elif data.startswith("gtime:"):
+            sec = int(parts[1])
+            tdb["groups"].update_one({"_id": gid}, {"$set": {"delete_time": sec}})
+            cfg["delete_time"] = sec
+            await answer_once(f"⏱️ {format_seconds(sec)} सेट हो गया!")
+            text, markup = build_group_panel(tdb, cfg)
+            await safe_edit(cb.message, text, markup)
 
-    elif data.startswith("gadm:list:"):
-        await cb.answer()
-        admins = cfg.get("admins", [])
-        txt = "👮 <b>DM Alert Admins:</b>\n<i>(Movie न मिलने पर इन्हें Personal DM जाएगा। हर Admin को एक बार बॉट में /start दबाना ज़रूरी है।)</i>\n\n"
-        btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
-        if admins:
+        elif data.startswith("gset:link:"):
+            await answer_once()
+            btns = [
+                [InlineKeyboardButton("⚡ Auto Link बनाएं", callback_data=f"glink:auto:{gid}")],
+                [InlineKeyboardButton("✏️ Custom Link भेजें", callback_data=f"glink:cust:{gid}")],
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
+            ]
+            await safe_edit(cb.message, f"🔗 <b>Channel Join Link:</b>\nअभी: {html.escape(str(cfg.get('channel_link') or 'सेट नहीं'))}", InlineKeyboardMarkup(btns))
+
+        elif data.startswith("glink:auto:"):
+            try:
+                chat = await context.bot.get_chat(cfg["channel_id"])
+                link = f"https://t.me/{chat.username}" if chat.username else await context.bot.export_chat_invite_link(cfg["channel_id"])
+                tdb["groups"].update_one({"_id": gid}, {"$set": {"channel_link": link, "force_sub": True}})
+                cfg["channel_link"], cfg["force_sub"] = link, True
+                await answer_once("✅ Auto Link सेट हो गया!")
+                text, markup = build_group_panel(tdb, cfg)
+                await safe_edit(cb.message, text, markup)
+            except Exception as e:
+                await answer_once(f"❌ Error: {str(e)[:80]}", True)
+
+        elif data.startswith("glink:cust:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_link", "gid": gid}
+            await safe_edit(cb.message, "✏️ अपने चैनल का Invite Link या `@Username` भेजें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
+
+        elif data.startswith("gset:ad:"):
+            await answer_once()
+            btns = [
+                [InlineKeyboardButton("✏️ नया Ad / Promo लिखें", callback_data=f"gad:cust:{gid}")],
+                [InlineKeyboardButton("🗑️ Ad हटाएं", callback_data=f"gad:off:{gid}")],
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")],
+            ]
+            await safe_edit(cb.message, f"📣 <b>Ad / Promo:</b>\nअभी: {html.escape(str(cfg.get('ad_text') or 'कोई नहीं'))}", InlineKeyboardMarkup(btns))
+
+        elif data.startswith("gad:cust:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_ad", "gid": gid}
+            await safe_edit(cb.message, "✏️ अपना Ad/Promo मैसेज लिखकर भेजें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]))
+
+        elif data.startswith("gad:off:"):
+            tdb["groups"].update_one({"_id": gid}, {"$set": {"ad_text": ""}})
+            cfg["ad_text"] = ""
+            await answer_once("🗑️ Ad हटा दिया गया!")
+            text, markup = build_group_panel(tdb, cfg)
+            await safe_edit(cb.message, text, markup)
+
+        elif data.startswith("gadm:list:"):
+            await answer_once()
+            admins = cfg.get("admins", [])
+            txt = "👮 <b>DM Alert Admins:</b>\n<i>(Movie न मिलने पर इन्हें Personal DM जाएगा। हर Admin को एक बार बॉट में /start दबाना ज़रूरी है।)</i>\n\n"
+            btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
+            if admins:
+                for a in admins:
+                    aname = str(a.get("name") or "Admin")
+                    txt += f"• {html.escape(aname)} — <code>{a['user_id']}</code>\n"
+                    btns.append([InlineKeyboardButton(f"🗑️ हटाएं: {aname[:20]}", callback_data=f"gadm:del:{a['user_id']}:{gid}")])
+            else:
+                txt += "कोई Admin नहीं जुड़ा।"
+            btns.append([InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")])
+            await safe_edit(cb.message, txt, InlineKeyboardMarkup(btns))
+
+        elif data.startswith("gadm:add:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_addadmin", "gid": gid}
+            await safe_edit(cb.message, "👮 नए Admin की <code>UserID Name</code> भेजें (जैसे `987654321 Rahul`) या उनका कोई मैसेज यहाँ Forward करें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"gadm:list:{gid}")]]))
+
+        elif data.startswith("gadm:del:"):
+            uid_del = int(parts[2])
+            admins = [a for a in cfg.get("admins", []) if a["user_id"] != uid_del]
+            tdb["groups"].update_one({"_id": gid}, {"$set": {"admins": admins}})
+            cfg["admins"] = admins
+            await answer_once("🗑️ Admin हटा दिया गया!")
+            txt = "👮 <b>DM Alert Admins:</b>\n\n"
+            btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
             for a in admins:
-                txt += f"• {html.escape(a['name'])} — <code>{a['user_id']}</code>\n"
-                btns.append([InlineKeyboardButton(f"🗑️ हटाएं: {a['name'][:20]}", callback_data=f"gadm:del:{a['user_id']}:{gid}")])
-        else:
-            txt += "कोई Admin नहीं जुड़ा।"
-        btns.append([InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")])
-        await safe_edit(cb.message, txt, InlineKeyboardMarkup(btns))
+                aname = str(a.get("name") or "Admin")
+                txt += f"• {html.escape(aname)} — <code>{a['user_id']}</code>\n"
+                btns.append([InlineKeyboardButton(f"🗑️ हटाएं: {aname[:20]}", callback_data=f"gadm:del:{a['user_id']}:{gid}")])
+            btns.append([InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")])
+            await safe_edit(cb.message, txt, InlineKeyboardMarkup(btns))
 
-    elif data.startswith("gadm:add:"):
-        await cb.answer()
-        user_input_state[user.id] = {"action": "g_addadmin", "gid": gid}
-        await safe_edit(cb.message, "👮 नए Admin की <code>UserID Name</code> भेजें (जैसे `987654321 Rahul`) या उनका कोई मैसेज यहाँ Forward करें:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"gadm:list:{gid}")]]))
+        elif data.startswith("gidx:ask:"):
+            await answer_once()
+            user_input_state[user.id] = {"action": "g_index", "gid": gid}
+            await safe_edit(
+                cb.message,
+                "📥 <b>पुरानी Movies Index करें:</b>\n\nअपने Movie चैनल की <b>सबसे आख़िरी (Latest) पोस्ट</b> का Link कॉपी करके यहाँ भेजें या आख़िरी पोस्ट को यहाँ Forward करें:",
+                InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]),
+            )
 
-    elif data.startswith("gadm:del:"):
-        uid_del = int(parts[2])
-        admins = [a for a in cfg.get("admins", []) if a["user_id"] != uid_del]
-        tdb["groups"].update_one({"_id": gid}, {"$set": {"admins": admins}})
-        cfg["admins"] = admins
-        await cb.answer("🗑️ Admin हटा दिया गया!")
-        txt = "👮 <b>DM Alert Admins:</b>\n\n"
-        btns = [[InlineKeyboardButton("➕ नया Admin जोड़ें", callback_data=f"gadm:add:{gid}")]]
-        for a in admins:
-            txt += f"• {html.escape(a['name'])} — <code>{a['user_id']}</code>\n"
-            btns.append([InlineKeyboardButton(f"🗑️ हटाएं: {a['name'][:20]}", callback_data=f"gadm:del:{a['user_id']}:{gid}")])
-        btns.append([InlineKeyboardButton("⬅️ Back", callback_data=f"grp:{gid}")])
-        await safe_edit(cb.message, txt, InlineKeyboardMarkup(btns))
+        elif data.startswith("gdis:ask:"):
+            await answer_once()
+            await safe_edit(
+                cb.message,
+                "⚠️ क्या आप वाकई इस ग्रुप को बॉट से <b>Disconnect</b> करना चाहते हैं?",
+                InlineKeyboardMarkup([[InlineKeyboardButton("✅ हाँ, Disconnect करें", callback_data=f"gdis:yes:{gid}"), InlineKeyboardButton("❌ नहीं", callback_data=f"grp:{gid}")]]),
+            )
 
-    elif data.startswith("gidx:ask:"):
-        await cb.answer()
-        user_input_state[user.id] = {"action": "g_index", "gid": gid}
-        await safe_edit(
-            cb.message,
-            "📥 <b>पुरानी Movies Index करें:</b>\n\nअपने Movie चैनल की <b>सबसे आख़िरी (Latest) पोस्ट</b> का Link कॉपी करके यहाँ भेजें या आख़िरी पोस्ट को यहाँ Forward करें:",
-            InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"grp:{gid}")]]),
+        elif data.startswith("gdis:yes:"):
+            cid = cfg["channel_id"]
+            tdb["groups"].delete_one({"_id": gid})
+            group_routes_col.delete_one({"_id": gid})
+            if tdb["groups"].count_documents({"channel_id": cid}) == 0:
+                channel_routes_col.delete_one({"_id": cid})
+            await answer_once("🔌 Group Disconnect हो गया!")
+            text, markup = build_main_menu(user.id, user.first_name or "User")
+            await safe_edit(cb.message, text, markup)
+
+    except Exception as e:
+        logger.exception("Callback Error")
+        await answer_once(f"⚠️ Error: {str(e)[:100]}", True)
+
+
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Exception while handling an update:", exc_info=context.error)
+    try:
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=f"⚠️ <b>Bot Error Log:</b>\n<code>{html.escape(str(context.error)[:300])}</code>",
+            parse_mode=ParseMode.HTML,
         )
-
-    elif data.startswith("gdis:ask:"):
-        await cb.answer()
-        await safe_edit(
-            cb.message,
-            "⚠️ क्या आप वाकई इस ग्रुप को बॉट से <b>Disconnect</b> करना चाहते हैं?",
-            InlineKeyboardMarkup([[InlineKeyboardButton("✅ हाँ, Disconnect करें", callback_data=f"gdis:yes:{gid}"), InlineKeyboardButton("❌ नहीं", callback_data=f"grp:{gid}")]]),
-        )
-
-    elif data.startswith("gdis:yes:"):
-        cid = cfg["channel_id"]
-        tdb["groups"].delete_one({"_id": gid})
-        group_routes_col.delete_one({"_id": gid})
-        if tdb["groups"].count_documents({"channel_id": cid}) == 0:
-            channel_routes_col.delete_one({"_id": cid})
-        await cb.answer("🔌 Group Disconnect हो गया!")
-        text, markup = build_main_menu(user.id, user.first_name or "User")
-        await safe_edit(cb.message, text, markup)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_error_handler(global_error_handler)
 
-    # Sirf 3 minimal commands (/start, /help, /connect)
     app.add_handler(CommandHandler(["start", "help"], start_or_help_cmd))
     app.add_handler(CommandHandler("connect", connect_cmd))
-
-    # Group mein koi bhi doosra command aaye to Assistant Bot reply (NO Contact Button)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.COMMAND, unknown_group_cmd))
-
-    # All Buttons Callback
     app.add_handler(CallbackQueryHandler(callback_handler))
-
-    # Channel New/Edited Posts
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST | filters.UpdateType.EDITED_CHANNEL_POST, handle_channel_post))
-
-    # PM Interactive Inputs + Batch Forward Import
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_pm_input))
-
-    # Group Movie Search
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, search_in_group))
 
-    print("🚀 Final Button-Based Pro Bot chalu ho gaya hai!")
-    app.run_polling()
+    print("🚀 Fixed Button-Based Pro Bot chalu ho gaya hai!")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
